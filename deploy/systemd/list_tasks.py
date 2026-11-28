@@ -30,7 +30,7 @@ def read_descriptions() -> dict[str, str]:
 
 
 def read_timer_states() -> dict[str, str]:
-    """Читает состояния таймеров, чтобы отличать перенесённые выгрузки от подготовленных."""
+    """Читает включённость таймеров systemd, чтобы найти выгрузки, не перенесённые на сервер."""
     try:
         result = subprocess.run(
             ["systemctl", "--user", "list-unit-files", "--type=timer", "--no-legend", "--no-pager"],
@@ -49,6 +49,25 @@ def read_timer_states() -> dict[str, str]:
     return states
 
 
+def read_active_timers() -> set[str]:
+    """Получает реально загруженные таймеры, отделяя активное расписание от включённых unit-файлов."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "list-timers", "--all", "--no-legend", "--no-pager"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return set()
+    return {
+        fields[4]
+        for line in result.stdout.splitlines()
+        if len(fields := line.split()) >= 5 and fields[4].startswith("start-vector-")
+    }
+
+
 def main() -> None:
     """Выводит все запланированные выгрузки с описанием и состоянием переноса на Linux."""
     config = json.loads(
@@ -58,15 +77,29 @@ def main() -> None:
     )
     descriptions = read_descriptions()
     states = read_timer_states()
+    active_timers = read_active_timers()
     print(f"Задач в расписании: {len(config['tasks'])}. Часовой пояс: {config['timezone']}\n")
     for task in config["tasks"]:
         name = task["name"]
-        timer_name = (
-            "start-vector-funnel-sales.timer"
-            if name == "funnel_sales"
-            else f"start-vector-{name}.timer"
-        )
-        state = states.get(timer_name, "нет таймера")
+        if name in {"market_orders_run", "market_status_from_db_run", "migration_data_to_hang_run"}:
+            timer_name = "start-vector-market-pipeline.timer"
+            is_composite = True
+        else:
+            timer_name = (
+                "start-vector-funnel-sales.timer"
+                if name == "funnel_sales"
+                else f"start-vector-{name}.timer"
+            )
+            is_composite = False
+        enabled = states.get(timer_name, "нет таймера")
+        if timer_name in active_timers:
+            state = "активен"
+        elif enabled == "enabled":
+            state = "включён, но не активен"
+        else:
+            state = enabled
+        if is_composite and state == "активен":
+            state = "активен через market-pipeline"
         print(f"{name} | {state} | {task['schedule']}")
         print(f"  {descriptions.get(name, 'Нет описания в реестре')}")
     extra = set(descriptions) - {task["name"] for task in config["tasks"]}

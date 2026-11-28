@@ -3,7 +3,33 @@
 import argparse
 import json
 import re
+import subprocess
 from pathlib import Path
+
+
+# Эти задачи уже запускаются по порядку общим market-pipeline.timer.
+COMPOSITE_TASKS = {"market_orders_run", "market_status_from_db_run", "migration_data_to_hang_run"}
+
+
+def installed_timer_names() -> set[str]:
+    """Находит уже установленные таймеры Start Vector, чтобы подготовка не перезаписывала расписания."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "list-unit-files", "--type=timer", "--no-legend", "--no-pager"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError("Не удалось получить состояния таймеров systemd; генерация остановлена.") from error
+
+    installed = set()
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if fields and fields[0].startswith("start-vector-"):
+            installed.add(fields[0])
+    return installed
 
 
 def calendar_expression(schedule: str, timezone: str) -> str:
@@ -45,6 +71,11 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--project-dir", default="/home/vuvuzela92/start_vector")
     parser.add_argument("--skip", action="append", default=[])
+    parser.add_argument(
+        "--missing-only",
+        action="store_true",
+        help="создать только отсутствующие таймеры, сохранив существующие units",
+    )
     args = parser.parse_args()
     if not args.project_dir.startswith("/") or "\\" in args.project_dir:
         raise ValueError("Каталог проекта должен быть абсолютным путём Linux")
@@ -62,6 +93,14 @@ def main() -> None:
 
     # Проверяем все выражения до записи файлов, чтобы не оставить неполный набор.
     calendars = {task["name"]: calendar_expression(task["schedule"], timezone) for task in tasks}
+    skipped = set(args.skip) | COMPOSITE_TASKS
+    existing = installed_timer_names() if args.missing_only else set()
+    selected_names = set(names) - skipped
+    if args.missing_only:
+        selected_names = {
+            name for name in selected_names
+            if f"start-vector-{name}.timer" not in existing
+        }
     args.output.mkdir(parents=True, exist_ok=True)
     service = (
         "[Unit]\nDescription=Start Vector: %i\n\n"
@@ -70,9 +109,11 @@ def main() -> None:
         f"ExecStart={args.project_dir}/.venv/bin/python {args.project_dir}/main.py %i\n"
         "TimeoutStartSec=1h\nKillMode=control-group\n"
     )
-    (args.output / "start-vector@.service").write_text(service, encoding="utf-8")
+    service_path = args.output / "start-vector@.service"
+    if not args.missing_only or not service_path.exists():
+        service_path.write_text(service, encoding="utf-8")
     for name, expression in calendars.items():
-        if name in args.skip:
+        if name not in selected_names:
             continue
         calendar_lines = expression if expression.startswith("OnCalendar=") else f"OnCalendar={expression}"
         timer = (
@@ -80,8 +121,10 @@ def main() -> None:
             f"[Timer]\n{calendar_lines}\nAccuracySec=1s\nPersistent=false\n"
             f"Unit=start-vector@{name}.service\n\n[Install]\nWantedBy=timers.target\n"
         )
-        (args.output / f"start-vector-{name}.timer").write_text(timer, encoding="utf-8")
-    print(f"Подготовлено таймеров: {len(tasks) - len(args.skip)}")
+        timer_path = args.output / f"start-vector-{name}.timer"
+        if not args.missing_only or not timer_path.exists():
+            timer_path.write_text(timer, encoding="utf-8")
+    print(f"Подготовлено таймеров: {len(selected_names)}")
 
 
 if __name__ == "__main__":
