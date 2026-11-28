@@ -9,6 +9,7 @@ from pathlib import Path
 
 # Эти задачи уже запускаются по порядку общим market-pipeline.timer.
 COMPOSITE_TASKS = {"market_orders_run", "market_status_from_db_run", "migration_data_to_hang_run"}
+TASK_TIMER_ALIASES = {"funnel_sales": {"start-vector-funnel-sales.timer", "start-vector-funnel_sales.timer"}}
 
 
 def installed_timer_names() -> set[str]:
@@ -99,7 +100,7 @@ def main() -> None:
     if args.missing_only:
         selected_names = {
             name for name in selected_names
-            if f"start-vector-{name}.timer" not in existing
+            if not (TASK_TIMER_ALIASES.get(name, {f"start-vector-{name}.timer"}) & existing)
         }
     args.output.mkdir(parents=True, exist_ok=True)
     service = (

@@ -7,6 +7,8 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+COMPOSITE_TASKS = {"market_orders_run", "market_status_from_db_run", "migration_data_to_hang_run"}
+TASK_TIMER_ALIASES = {"funnel_sales": ("start-vector-funnel-sales.timer", "start-vector-funnel_sales.timer")}
 
 
 def read_descriptions() -> dict[str, str]:
@@ -81,23 +83,23 @@ def main() -> None:
     print(f"Задач в расписании: {len(config['tasks'])}. Часовой пояс: {config['timezone']}\n")
     for task in config["tasks"]:
         name = task["name"]
-        if name in {"market_orders_run", "market_status_from_db_run", "migration_data_to_hang_run"}:
+        if name in COMPOSITE_TASKS:
             timer_name = "start-vector-market-pipeline.timer"
+            candidate_names = (timer_name,)
             is_composite = True
         else:
-            timer_name = (
-                "start-vector-funnel-sales.timer"
-                if name == "funnel_sales"
-                else f"start-vector-{name}.timer"
-            )
+            candidate_names = TASK_TIMER_ALIASES.get(name, (f"start-vector-{name}.timer",))
             is_composite = False
-        enabled = states.get(timer_name, "нет таймера")
-        if timer_name in active_timers:
+        active_candidates = set(candidate_names) & active_timers
+        enabled_candidates = {states.get(candidate, "нет таймера") for candidate in candidate_names}
+        if active_candidates:
             state = "активен"
-        elif enabled == "enabled":
+        elif "enabled" in enabled_candidates:
             state = "включён, но не активен"
+        elif any(value != "нет таймера" for value in enabled_candidates):
+            state = ", ".join(sorted(enabled_candidates))
         else:
-            state = enabled
+            state = "нет таймера"
         if is_composite and state == "активен":
             state = "активен через market-pipeline"
         print(f"{name} | {state} | {task['schedule']}")
