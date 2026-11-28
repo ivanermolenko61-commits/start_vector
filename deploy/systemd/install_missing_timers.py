@@ -1,4 +1,4 @@
-"""Устанавливает подготовленные таймеры, чтобы перенести недостающие выгрузки на сервер."""
+"""Включает подготовленные таймеры, чтобы перенести отключённые выгрузки на сервер."""
 
 import argparse
 import shutil
@@ -7,37 +7,37 @@ from pathlib import Path
 
 
 def main() -> None:
-    """Копирует только новые units в пользовательский systemd и включает соответствующие расписания."""
-    parser = argparse.ArgumentParser(description="Установить недостающие таймеры Start Vector")
+    """Включает выбранные таймеры, не меняя расписания уже установленных unit-файлов."""
+    parser = argparse.ArgumentParser(description="Включить подготовленные таймеры Start Vector")
     parser.add_argument("--source", type=Path, required=True)
     args = parser.parse_args()
 
     timer_files = sorted(args.source.glob("start-vector-*.timer"))
     if not timer_files:
-        raise SystemExit("В каталоге нет подготовленных таймеров; установка остановлена.")
+        raise SystemExit("В каталоге нет подготовленных таймеров; включение остановлено.")
+    timer_names = {timer.name for timer in timer_files}
+    funnel_aliases = {"start-vector-funnel-sales.timer", "start-vector-funnel_sales.timer"}
+    if funnel_aliases <= timer_names:
+        raise SystemExit("Найдены два таймера funnel_sales; включение остановлено во избежание дубля.")
 
     unit_dir = Path.home() / ".config" / "systemd" / "user"
     unit_dir.mkdir(parents=True, exist_ok=True)
-    service_source = args.source / "start-vector@.service"
-    service_target = unit_dir / service_source.name
-    if not service_target.exists():
-        shutil.copy2(service_source, service_target)
-
-    installed_timers = []
+    selected_timers = []
     for timer_source in timer_files:
         timer_target = unit_dir / timer_source.name
         if timer_target.exists():
-            continue
-        shutil.copy2(timer_source, timer_target)
-        installed_timers.append(timer_source.name)
+            selected_timers.append(timer_source.name)
+        else:
+            shutil.copy2(timer_source, timer_target)
+            selected_timers.append(timer_source.name)
 
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-    if installed_timers:
+    if selected_timers:
         subprocess.run(
-            ["systemctl", "--user", "enable", "--now", *installed_timers],
+            ["systemctl", "--user", "enable", "--now", *selected_timers],
             check=True,
         )
-    print(f"Включено новых таймеров: {len(installed_timers)}")
+    print(f"Включено таймеров: {len(selected_timers)}")
 
 
 if __name__ == "__main__":

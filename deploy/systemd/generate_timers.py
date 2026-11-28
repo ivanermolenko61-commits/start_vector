@@ -12,8 +12,8 @@ COMPOSITE_TASKS = {"market_orders_run", "market_status_from_db_run", "migration_
 TASK_TIMER_ALIASES = {"funnel_sales": {"start-vector-funnel-sales.timer", "start-vector-funnel_sales.timer"}}
 
 
-def installed_timer_names() -> set[str]:
-    """Находит уже установленные таймеры Start Vector, чтобы подготовка не перезаписывала расписания."""
+def timer_states() -> dict[str, str]:
+    """Читает состояния unit-файлов, чтобы подготовить выключенные расписания для переноса."""
     try:
         result = subprocess.run(
             ["systemctl", "--user", "list-unit-files", "--type=timer", "--no-legend", "--no-pager"],
@@ -25,12 +25,12 @@ def installed_timer_names() -> set[str]:
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         raise RuntimeError("Не удалось получить состояния таймеров systemd; генерация остановлена.") from error
 
-    installed = set()
+    states = {}
     for line in result.stdout.splitlines():
         fields = line.split()
-        if fields and fields[0].startswith("start-vector-"):
-            installed.add(fields[0])
-    return installed
+        if len(fields) >= 2 and fields[0].startswith("start-vector-"):
+            states[fields[0]] = fields[1]
+    return states
 
 
 def calendar_expression(schedule: str, timezone: str) -> str:
@@ -72,10 +72,11 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--project-dir", default="/home/vuvuzela92/start_vector")
     parser.add_argument("--skip", action="append", default=[])
+    parser.add_argument("--missing-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
-        "--missing-only",
+        "--disabled-only",
         action="store_true",
-        help="создать только отсутствующие таймеры, сохранив существующие units",
+        help="подготовить выключенные таймеры, не перезаписывая существующие расписания",
     )
     args = parser.parse_args()
     if not args.project_dir.startswith("/") or "\\" in args.project_dir:
@@ -95,12 +96,20 @@ def main() -> None:
     # Проверяем все выражения до записи файлов, чтобы не оставить неполный набор.
     calendars = {task["name"]: calendar_expression(task["schedule"], timezone) for task in tasks}
     skipped = set(args.skip) | COMPOSITE_TASKS
-    existing = installed_timer_names() if args.missing_only else set()
+    states = timer_states() if args.missing_only or args.disabled_only else {}
     selected_names = set(names) - skipped
     if args.missing_only:
         selected_names = {
             name for name in selected_names
-            if not (TASK_TIMER_ALIASES.get(name, {f"start-vector-{name}.timer"}) & existing)
+            if not (TASK_TIMER_ALIASES.get(name, {f"start-vector-{name}.timer"}) & states.keys())
+        }
+    elif args.disabled_only:
+        selected_names = {
+            name for name in selected_names
+            if any(
+                states.get(timer_name) == "disabled"
+                for timer_name in TASK_TIMER_ALIASES.get(name, {f"start-vector-{name}.timer"})
+            )
         }
     args.output.mkdir(parents=True, exist_ok=True)
     service = (
@@ -111,7 +120,7 @@ def main() -> None:
         "TimeoutStartSec=1h\nKillMode=control-group\n"
     )
     service_path = args.output / "start-vector@.service"
-    if not args.missing_only or not service_path.exists():
+    if not (args.missing_only or args.disabled_only) or not service_path.exists():
         service_path.write_text(service, encoding="utf-8")
     for name, expression in calendars.items():
         if name not in selected_names:
@@ -123,7 +132,7 @@ def main() -> None:
             f"Unit=start-vector@{name}.service\n\n[Install]\nWantedBy=timers.target\n"
         )
         timer_path = args.output / f"start-vector-{name}.timer"
-        if not args.missing_only or not timer_path.exists():
+        if not (args.missing_only or args.disabled_only) or not timer_path.exists():
             timer_path.write_text(timer, encoding="utf-8")
     print(f"Подготовлено таймеров: {len(selected_names)}")
 

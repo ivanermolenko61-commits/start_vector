@@ -55,7 +55,7 @@ def read_active_timers() -> set[str]:
     """Получает реально загруженные таймеры, отделяя активное расписание от включённых unit-файлов."""
     try:
         result = subprocess.run(
-            ["systemctl", "--user", "list-timers", "--all", "--no-legend", "--no-pager"],
+            ["systemctl", "--user", "list-timers", "--no-legend", "--no-pager"],
             capture_output=True,
             text=True,
             check=True,
