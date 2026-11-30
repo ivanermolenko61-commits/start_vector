@@ -18,6 +18,8 @@ UNIT_TABLE_TITLE = "UNIT 2.0 (tested) управление остатками"
 UNIT_SHEET_TITLE = "MAIN (tested)"
 UNIT_FBO_SPREADSHEET_ID = "1bvZLSNb-CdWzuyBScL6C6x2fw--U1F8BD9PY4krElc4"
 UNIT_FBO_SHEET_TITLE = "Остатки ФБО"
+STOCK_COST_SPREADSHEET_ID = "1NV6qRF2uQhQbbpkbE2YrnVTQbOfuRx4h8aUH2RmQXjs"
+STOCK_COST_SHEET_TITLE = "Стоимость остатков"
 UNIT_FBO_COLUMNS = [
     "local_vendor_code",
     "purchase_price",

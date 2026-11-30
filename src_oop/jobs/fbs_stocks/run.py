@@ -18,6 +18,7 @@ from src_oop.jobs.fbs_stocks.config import (
     UNIT_FBO_SPREADSHEET_ID,
 )
 from src_oop.jobs.fbs_stocks.service import FBSStocksService
+from src_oop.jobs.fbs_stocks.stock_cost_view import update_stock_cost_view
 from src_oop.jobs.fbs_stocks.telegram.models import FBSJobFailureContext
 from src_oop.jobs.fbs_stocks.telegram.notifier import FBSStocksTelegramNotifier
 
@@ -169,13 +170,14 @@ async def auto_refill_fbs_stocks_from_unit_async() -> None:
         raise
 
 
-def _update_fbo_stocks_in_unit() -> None:
+def _update_fbo_stocks_in_unit() -> bool:
     """Выгружает сводку ФБО за текущую дату PostgreSQL в отдельный лист UNIT.
 
     Запрос берёт все склады и аккаунты, группирует по локальному артикулу и
     добавляет максимальную закупочную цену. Пустой снимок не очищает лист.
     Перед полной перезаписью проверяются заголовки, чтобы не стереть чужие
-    поля или формулы. Ошибка БД либо Google Sheets прерывает этап с ФБО.
+    поля или формулы. Возвращает False при пустом снимке, чтобы следующий
+    этап не построил витрину на вчерашних данных ФБО.
     """
 
     logger.info("Старт обновления остатков ФБО в UNIT.")
@@ -185,7 +187,7 @@ def _update_fbo_stocks_in_unit() -> None:
             "Остатки ФБО за текущую дату пусты: лист не изменён, "
             "этап с ФБО завершён."
         )
-        return
+        return False
 
     dataframe = dataframe.reindex(columns=UNIT_FBO_COLUMNS)
     for column in UNIT_FBO_COLUMNS[1:]:
@@ -204,15 +206,18 @@ def _update_fbo_stocks_in_unit() -> None:
         )
     google_tabs.set_df_to_google(dataframe)
     logger.info("Остатки ФБО в UNIT обновлены: строк=%s.", len(dataframe.index))
+    return True
 
 
 def update_stocks_in_unit() -> None:
-    """Обновляет FBS и ФБО в UNIT в рамках одного запуска задачи.
+    """Обновляет FBS, ФБО и рассчитанную витрину стоимости остатков.
 
     FBS-этап получает фактические остатки через WB API и обновляет основную
     колонку UNIT. Независимый ФБО-этап читает снимок PostgreSQL и перезаписывает
     лист «Остатки ФБО». Оба этапа выполняются даже при сбое одного из них;
     ошибки возвращаются вызывающему коду после завершения второго этапа.
+    Если оба обновления прошли успешно и ФБО не пусто, по данным UNIT рассчитывается
+    витрина `WMS остатки!P:AE` и публикуется в финансовый анализ с A1.
     """
 
     async def run_both() -> None:
@@ -232,6 +237,13 @@ def update_stocks_in_unit() -> None:
             raise errors[0]
         if errors:
             raise ExceptionGroup("Не удалось обновить FBS и ФБО остатки в UNIT.", errors)
+        if results[1] is False:
+            logger.warning(
+                "Витрина стоимости остатков не обновлена: текущий снимок ФБО пуст, "
+                "данные FBS уже обновлены."
+            )
+            return
+        await asyncio.to_thread(update_stock_cost_view)
 
     asyncio.run(run_both())
 
