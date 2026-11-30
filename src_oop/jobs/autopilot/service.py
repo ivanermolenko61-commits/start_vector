@@ -5,7 +5,7 @@ import logging
 import math
 from collections import defaultdict
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -21,6 +21,7 @@ from src_oop.jobs.autopilot.config import (
     MAX_CONCURRENT_ACCOUNTS,
     UNIT_ARTICLE_COLUMN_NAME,
     UNIT_CLIENT_PRICE_HEADER,
+    UNIT_COMPETITOR_PRICE_COMPARISON_HEADER,
     UNIT_EXPECTED_REMAINS_HEADER,
     UNIT_MARGIN_COLUMN_NAME,
     UNIT_REVIEWS_COUNT_HEADER,
@@ -78,7 +79,8 @@ class AutopilotHourlyService:
         успешной записи A2 получает время актуализации. После этого сценарий
         дописывает расходы Cometa, рекламную активность, прибыль по ИУ по
         формуле daily-витрины с резервом из «Мар» UNIT, остатки и отзывы и остальные нужные
-        показатели порциями; CPM и «Органика» не выгружаются. Онлайн-парсинг
+        показатели порциями; сравнение с конкурентами берётся из UNIT в F,
+        CPM и «Органика» не выгружаются. Онлайн-парсинг
         цен/СПП/рейтинга WB временно защищен
         флагом. Первый успешный финансовый срез часа сохраняется в БД до
         дополнительных блоков и независимо от результата записи ПУ. День
@@ -179,6 +181,7 @@ class AutopilotHourlyService:
         unit_client_prices: MetricValues = {}
         unit_reviews_count: MetricValues = {}
         unit_margins: MetricValues = {}
+        unit_competitor_price_comparison: MetricValues = {}
         try:
             unit_connector = GoogleTabs(
                 table_title=unit_gs["title"], sheet_title=unit_gs["unit_sheet"],
@@ -189,11 +192,13 @@ class AutopilotHourlyService:
                 unit_client_prices,
                 unit_reviews_count,
                 unit_margins,
+                unit_competitor_price_comparison,
             ) = self._load_unit_metrics(unit_connector)
         except Exception as error:
             logger.warning(
                 "Данные UNIT не получены после повторов; остаток, скидка, цена, отзывы "
-                "и резервная маржа пропущены, сценарий продолжается: error_type=%s",
+                "резервная маржа и сравнение цен с конкурентами пропущены, "
+                "сценарий продолжается: error_type=%s",
                 type(error).__name__,
             )
 
@@ -281,10 +286,15 @@ class AutopilotHourlyService:
         remaining_metrics["spp"] = unit_wb_discount
         remaining_metrics["payment_type"] = payment_types
         remaining_metrics["reviews_count"] = unit_reviews_count
+        remaining_metrics["competitor_price_comparison"] = unit_competitor_price_comparison
         logger.info("Свободные остатки UNIT подготовлены для почасовой записи в ПУ: rows=%s", len(unit_remains))
         logger.info("Фактическая скидка WB из UNIT подготовлена для почасовой записи в ПУ: rows=%s", len(unit_wb_discount))
         logger.info("Типы оплаты рекламы подготовлены для записи в AS: rows=%s", len(payment_types))
         logger.info("Количество отзывов WB из UNIT подготовлено для записи в H: rows=%s", len(unit_reviews_count))
+        logger.info(
+            "Сравнение цен с конкурентами из UNIT подготовлено для записи в F: rows=%s",
+            len(unit_competitor_price_comparison),
+        )
         remaining_metrics.update(calculation_metrics)
         remaining_metrics.update(advert_metrics)
 
@@ -597,15 +607,17 @@ class AutopilotHourlyService:
     @staticmethod
     def _load_unit_metrics(
         connector: GoogleTabs,
-    ) -> tuple[MetricValues, MetricValues, MetricValues, MetricValues, MetricValues]:
-        """Читает остатки, скидку, цену, отзывы и маржу UNIT с повторами.
+    ) -> tuple[MetricValues, MetricValues, MetricValues, MetricValues, MetricValues, MetricValues]:
+        """Читает остатки, скидку, цену, отзывы, маржу и сравнение цен UNIT.
 
         Заголовки определяют смещаемые колонки. Общая колонка артикулов читается
         вместе с метриками. Пустые значения пропускаются, скидка переводится
         в долю. Клиентская цена служит резервом для текущего дня, когда WB
         источники не дали положительную цену. Количество отзывов передается в
         фиксированную колонку H, а «Мар» резервирует нулевой или ошибочный расчет
-        прибыли по ИУ. Отсутствие заголовка не блокирует остальные метрики.
+        прибыли по ИУ. Сравнение с конкурентами переносится в F: проценты
+        становятся долей для формата Sheets, текстовые статусы сохраняются.
+        Отсутствие заголовка не блокирует остальные метрики.
         """
         worksheet = connector.sheet_title
         headers = connector.execute_with_retry(
@@ -618,6 +630,7 @@ class AutopilotHourlyService:
             UNIT_CLIENT_PRICE_HEADER,
             UNIT_REVIEWS_COUNT_HEADER,
             UNIT_MARGIN_COLUMN_NAME,
+            UNIT_COMPETITOR_PRICE_COMPARISON_HEADER,
         )
         indexes = {
             name: AutopilotHourlyService._find_unit_column_index(headers, name)
@@ -625,7 +638,7 @@ class AutopilotHourlyService:
         }
         if indexes[UNIT_ARTICLE_COLUMN_NAME] is None:
             logger.warning("В UNIT отсутствует колонка артикулов; остаток и скидка пропущены.")
-            return {}, {}, {}, {}, {}
+            return {}, {}, {}, {}, {}, {}
         available = [name for name in names if indexes[name] is not None]
         for name in names:
             if indexes[name] is None:
@@ -647,6 +660,7 @@ class AutopilotHourlyService:
         client_prices: MetricValues = {}
         reviews_count: MetricValues = {}
         margins: MetricValues = {}
+        competitor_price_comparison: MetricValues = {}
         for position, sku in enumerate(columns[UNIT_ARTICLE_COLUMN_NAME]):
             sku_text = str(sku).strip()
             if not sku_text.isdigit():
@@ -657,9 +671,28 @@ class AutopilotHourlyService:
                 (UNIT_CLIENT_PRICE_HEADER, client_prices),
                 (UNIT_REVIEWS_COUNT_HEADER, reviews_count),
                 (UNIT_MARGIN_COLUMN_NAME, margins),
+                (UNIT_COMPETITOR_PRICE_COMPARISON_HEADER, competitor_price_comparison),
             ):
                 column = columns.get(name, [])
                 if position >= len(column):
+                    continue
+                if name == UNIT_COMPETITOR_PRICE_COMPARISON_HEADER:
+                    raw_value = str(column[position]).strip()
+                    if not raw_value:
+                        continue
+                    numeric_value = (
+                        raw_value.replace("%", "").replace("\xa0", "")
+                        .replace(" ", "").replace(",", ".")
+                    )
+                    try:
+                        number = Decimal(numeric_value)
+                        if number.is_finite():
+                            output[int(sku_text)] = (
+                                float(number / 100)
+                                if "%" in raw_value else float(number)
+                            )
+                    except InvalidOperation:
+                        output[int(sku_text)] = raw_value
                     continue
                 value = (
                     str(column[position]).strip().replace("%", "")
@@ -684,7 +717,10 @@ class AutopilotHourlyService:
                     )
                 except (ValueError, ArithmeticError):
                     continue
-        return remains, discounts, client_prices, reviews_count, margins
+        return (
+            remains, discounts, client_prices, reviews_count, margins,
+            competitor_price_comparison,
+        )
 
     @staticmethod
     def _apply_unit_margin_fallback(

@@ -263,8 +263,8 @@ class AutopilotSheetsWriter:
 
         Бизнес-логика:
         большинство hourly-метрик пишутся в колонку текущего дневного блока со
-        смещением, но `unit_free_stock` является моментальным снимком UNIT и
-        должен попадать в фиксированную колонку `DU` без смещения по датам.
+        смещением, но текущие показатели UNIT, включая остаток в `DU` и
+        сравнение с конкурентами в `F`, пишутся без смещения по датам.
         """
         base_column = METRIC_TO_BASE_COLUMN[metric_name]
         if metric_name in METRICS_WITHOUT_DATE_OFFSET:
