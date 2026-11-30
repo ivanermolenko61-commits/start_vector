@@ -49,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 # Названия колонок, участвующих в сопоставлении и сверке.
 ORDER_LINE_ID_COLUMN = "ORDER_LINE_ID"
+ORDER_NUMBER_1C_COLUMN = "Номер заказа в 1С"
 STATUS_COLUMN = "Статус"
 WILD_COLUMN = "wild"
 ORDER_QTY_COLUMN = "Кол-во к заказу"
@@ -150,8 +151,8 @@ TARGET_DATA_ROW_INDEX = 4
 BATCH_UPDATE_CHUNK_SIZE = 500
 # Ячейка с датой и временем последней успешной обратной синхронизации в таблице закупщиков.
 LAST_SYNC_CELL = "B1"
-# Ключ автоматической приемки: номер трака, номер ТС и wild.
-AcceptanceKey = tuple[str, str, str]
+# Ключ автоматической приемки: номер трака, номер ТС, wild и номер заказа 1С.
+AcceptanceKey = tuple[str, str, str, str]
 # Ключ словаря дат прибытия: номер трака и номер ТС.
 TruckTransportKey = tuple[str, str]
 
@@ -183,7 +184,7 @@ class AcceptanceStatusResult:
 
     Бизнес-логика:
     - строка получает статус ``принят складом`` только при полном совпадении
-      трака, автомобиля, wild и количества с данными БД;
+      трака, автомобиля, wild, номера заказа 1С и количества с данными БД;
     - если ключ совпал, но количество нет, строка получает статус
       ``расхождения при приемке``;
     - если ключ не найден или найден неоднозначно, статус не меняется.
@@ -756,9 +757,8 @@ class LogisticVedReverseUpdater:
 
         Бизнес-логика:
         автоматическая приемка у логистов должна опираться на фактические данные
-        прихода из БД. Для надежного совпадения используется связка из номера
-        трака, номера автомобиля и wild. Количество сравнивается отдельно уже
-        после совпадения ключа.
+        прихода из БД. В индекс входят трак, номер ТС, wild и однозначный номер
+        заказа 1С. Количество сравнивается после совпадения всех четырех полей.
         """
         dataframe = self.database_cls.read_sql_to_dataframe(SUPPLY_ACCEPTANCE_STATUS_QUERY)
         logger.info(
@@ -772,6 +772,7 @@ class LogisticVedReverseUpdater:
                 truck_number=row.get("truck_number", ""),
                 transport_number=row.get("transport_number", ""),
                 wild=row.get("local_vendor_code", ""),
+                order_number_1c=row.get("order_number_1c", ""),
             )
             if not all(key):
                 continue
@@ -834,8 +835,8 @@ class LogisticVedReverseUpdater:
         """Готовит точечные обновления статуса приемки для всех строк ОТЧЁТ_2.0.
 
         Бизнес-правило:
-        - если совпали ``Номер Трака + Номер ТС + wild`` и количество, ставим
-          ``принят складом``;
+        - если совпали ``Номер Трака + Номер ТС + wild + Номер заказа в 1С``
+          и количество, ставим ``принят складом``;
         - если совпал ключ, но количество не совпало, ставим
           ``расхождения при приемке``;
         - если ключ не совпал или совпадение неоднозначно, текущий статус
@@ -883,15 +884,15 @@ class LogisticVedReverseUpdater:
     ) -> AcceptanceStatusResult:
         """Определяет итоговый статус приемки для строки логистов по данным БД.
 
-        Метод обслуживает финальный этап логистического сценария: после всех
-        обменов с закупщиками он проверяет, подтверждена ли приемка фактическими
-        данными из БД. Статус меняется только при полном совпадении ключа и,
-        при необходимости, количества.
+        После обмена с закупщиками метод сверяет количество по одному приходу
+        с полным ключом, включая номер заказа 1С. При пустом номере в отчете
+        или без однозначного совпадения сохраняется текущий статус.
         """
         acceptance_key = self._build_acceptance_key(
             truck_number=target_row.get(TRUCK_NUMBER_COLUMN, ""),
             transport_number=target_row.get(TRANSPORT_NUMBER_COLUMN, ""),
             wild=target_row.get(WILD_COLUMN, ""),
+            order_number_1c=target_row.get(ORDER_NUMBER_1C_COLUMN, ""),
         )
         if not all(acceptance_key):
             return AcceptanceStatusResult(
@@ -1084,18 +1085,19 @@ class LogisticVedReverseUpdater:
         truck_number: object,
         transport_number: object,
         wild: object,
+        order_number_1c: object,
     ) -> AcceptanceKey:
-        """Собирает нормализованный ключ автоприемки из трех бизнес-полей.
+        """Собирает нормализованный ключ автоприемки из полей прихода.
 
         Бизнес-логика:
-        приемка подтверждается по совпадению номера трака, номера ТС и wild.
-        Количество не входит в ключ, потому что оно проверяется отдельно и при
-        расхождении переводит строку в статус ``расхождения при приемке``.
+        номер заказа 1С различает заказы с одинаковыми траком, ТС и wild.
+        Количество сравнивается отдельно, чтобы выявлять расхождения приемки.
         """
         return (
             self._normalize_string(truck_number),
             self._normalize_string(transport_number),
             self._normalize_string(wild),
+            self._normalize_string(order_number_1c),
         )
 
     def _build_truck_transport_key(

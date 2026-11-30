@@ -70,14 +70,27 @@ ved_logistics_2026 = {
 # Из таблицы приходов забираются только валидные строки с заполненными
 # номером автомобиля, номером трака и wild. Документы, начинающиеся с "К",
 # исключаются, потому что по ним не нужно вести количественный учет.
+# Номер заказа берется из таблицы заказов по GUID прихода. Группировка
+# сохраняет одну строку на GUID и пропускает пустые и неоднозначные привязки.
 SUPPLY_ACCEPTANCE_STATUS_QUERY = text(
     """
+    WITH orders_by_guid AS (
+        SELECT o.guid,
+               min(btrim(o.document_number)) AS order_number_1c
+        FROM public.ordered_goods_from_buyers AS o
+        WHERE o.guid <> '00000000-0000-0000-0000-000000000000'
+          AND nullif(btrim(o.document_number), '') IS NOT NULL
+        GROUP BY o.guid
+        HAVING count(DISTINCT btrim(o.document_number)) = 1
+    )
     SELECT
            btrim(s.transport_number) AS transport_number,
            btrim(s.truck_number) AS truck_number,
            btrim(s.local_vendor_code) AS local_vendor_code,
+           o.order_number_1c,
            s.quantity
     FROM supply_to_sellers_warehouse s
+    JOIN orders_by_guid AS o ON o.guid = nullif(btrim(s.order_guid), '')
     WHERE s.is_valid IS TRUE
       AND s.truck_number IS NOT NULL
       AND btrim(s.truck_number) <> ''
