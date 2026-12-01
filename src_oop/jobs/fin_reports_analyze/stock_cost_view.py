@@ -141,7 +141,9 @@ def build_stock_cost_view(
 
     Порядок товаров и первое совпадение по основным полям берутся из
     `MAIN (tested)`; клиентская цена берётся из уже усреднённых цен `card_data`
-    после процентной скидки, а при отсутствии подходящих карточек равна нулю.
+    после процентной скидки. Если цена БД отсутствует или не положительна,
+    берётся средняя числовая цена по этому wild из колонки M `MAIN (tested)`.
+    Нечисловые ячейки M пропускаются, а при отсутствии обеих цен берётся ноль.
     Нечисловая закупочная цена в H первой строки товара также заменяется на
     ноль без подстановки цены из дубля; количество и другие поля сохраняются.
     Цена без НДС ищется сначала по последнему совпадению в `Лист111` E5:F,
@@ -153,9 +155,9 @@ def build_stock_cost_view(
     соответствующее количество, умноженное на среднюю цену для клиента.
     """
 
-    if len(main_ranges) != 4:
-        raise ValueError("Для расчёта стоимости остатков нужны четыре диапазона MAIN.")
-    articles, names_and_prices, fbs_stocks, free_stocks = main_ranges
+    if len(main_ranges) != 5:
+        raise ValueError("Для расчёта стоимости остатков нужны пять диапазонов MAIN.")
+    articles, names_and_prices, customer_prices, fbs_stocks, free_stocks = main_ranges
 
     no_vat_primary: dict[str, tuple[object, int]] = {}
     no_vat_receipts: dict[str, tuple[object, int]] = {}
@@ -183,8 +185,36 @@ def build_stock_cost_view(
                 _number(_cell([row], 0, 4), sheet="Остатки ФБО", cell=f"E{index}", article=code),
             )
 
+    customer_totals: dict[str, Decimal] = {}
+    customer_counts: dict[str, int] = {}
+    invalid_customer_price_count = 0
+    invalid_customer_price_cells: list[str] = []
+    for index, article_row in enumerate(articles):
+        code = str(_cell([article_row], 0)).strip()
+        raw_price = _cell(customer_prices, index)
+        if not code or raw_price in ("", None):
+            continue
+        cell = f"M{index + 2}"
+        try:
+            price = _number(raw_price, sheet="MAIN (tested)", cell=cell, article=code)
+        except ValueError:
+            invalid_customer_price_count += 1
+            if len(invalid_customer_price_cells) < 10:
+                invalid_customer_price_cells.append(cell)
+            continue
+        customer_totals[code] = customer_totals.get(code, Decimal(0)) + price
+        customer_counts[code] = customer_counts.get(code, 0) + 1
+    if invalid_customer_price_count:
+        logger.warning(
+            "При резервном расчёте цены клиента пропущены нечисловые ячейки "
+            "MAIN (tested), колонка M; расчёт продолжается | count=%s | cells=%s",
+            invalid_customer_price_count,
+            ", ".join(invalid_customer_price_cells),
+        )
+
     output: list[list[object]] = []
     seen: set[str] = set()
+    main_price_fallback_wilds: set[str] = set()
     invalid_purchase_price_count = 0
     invalid_purchase_price_cells: list[str] = []
     for index, article_row in enumerate(articles):
@@ -203,7 +233,15 @@ def build_stock_cost_view(
             invalid_purchase_price_count += 1
             if len(invalid_purchase_price_cells) < 10:
                 invalid_purchase_price_cells.append(purchase_cell)
-        customer_price = Decimal(str(client_price_by_wild.get(code, 0)))
+        database_price = Decimal(str(client_price_by_wild.get(code, 0)))
+        customer_price = (
+            database_price
+            if database_price > 0
+            else customer_totals.get(code, Decimal(0))
+            / customer_counts.get(code, 1)
+        )
+        if database_price <= 0 and customer_price > 0:
+            main_price_fallback_wilds.add(code)
         physical = _number(
             _cell(fbs_stocks, index),
             sheet="MAIN (tested)", cell=f"AX{index + 2}", article=code,
@@ -261,6 +299,12 @@ def build_stock_cost_view(
             invalid_purchase_price_count,
             ", ".join(invalid_purchase_price_cells),
         )
+    if main_price_fallback_wilds:
+        logger.info(
+            "Для товаров без положительной цены в card_data применена цена "
+            "из MAIN (tested), колонка M | wild_count=%s",
+            len(main_price_fallback_wilds),
+        )
     return pd.DataFrame(output, columns=STOCK_COST_COLUMNS)
 
 
@@ -294,7 +338,8 @@ def calculate_stock_cost_view() -> pd.DataFrame | None:
     """Рассчитывает стоимость остатков UNIT без записи в финансовую таблицу.
 
     Читает исходные диапазоны `MAIN (tested)`, `Лист111`, `Сопост` и
-    «Остатки ФБО» с retry, а цену клиента по wild берёт из `card_data`.
+    «Остатки ФБО» с retry. Цену клиента по wild берёт из `card_data`, а при
+    нулевой или отсутствующей цене БД — из колонки M `MAIN (tested)`.
     Снимок ФБО должен быть обновлён сегодня по времени
     Москвы, иначе финансовая задача пропускает публикацию до следующего
     запуска, не смешивая свежие FBS со старыми ФБО. Возвращает данные для
@@ -339,7 +384,7 @@ def calculate_stock_cost_view() -> pd.DataFrame | None:
     main_ranges = source.execute_with_retry(
         "чтение колонок MAIN для стоимости остатков",
         source.sheet_title.batch_get,
-        ["C2:C", "G2:H", "AX2:AX", "AY2:AY"],
+        ["C2:C", "G2:H", "M2:M", "AX2:AX", "AY2:AY"],
         value_render_option="UNFORMATTED_VALUE",
     )
     wilds = {

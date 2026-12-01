@@ -249,6 +249,7 @@ def _get_order_goods_totals(
     statuses: set[str],
     scenario_name: str,
     snapshot_date: date,
+    main_client_price_by_wild: dict[str, float] | None = None,
 ) -> dict[str, InTransitCosts]:
     """Считает по каждому wild количество и три стоимости товара в пути.
 
@@ -263,8 +264,9 @@ def _get_order_goods_totals(
     если её нет, используется построчная плановая цена, чтобы сохранить
     разные цены одного `wild`. Цена клиента берётся из `card_data` как
     средняя по карточкам одного wild после процентной скидки. Если она
-    отсутствует или не положительна,
-    применяется закупочная цена × 2. Строки без цены для такой оценки
+    отсутствует или не положительна, берётся цена из MAIN (tested),
+    переданная из расчёта остатков. При отсутствии обеих цен применяется
+    закупочная цена × 2. Строки без цены для такой оценки
     исключаются только из суммы по цене клиента.
     """
     order_spreadsheet_id = "1fXiijP8vMYv8vEFN1BnnTcqioCT_P2t1tgogi_ATh_8"
@@ -350,6 +352,20 @@ def _get_order_goods_totals(
         )
 
     client_price_by_wild = fetch_card_client_prices(set(order_lines_by_wild))
+    main_price_fallback_wilds: set[str] = set()
+    if main_client_price_by_wild:
+        for wild in order_lines_by_wild:
+            if client_price_by_wild.get(wild, 0) <= 0:
+                fallback_price = main_client_price_by_wild.get(wild, 0)
+                if fallback_price > 0:
+                    client_price_by_wild[wild] = fallback_price
+                    main_price_fallback_wilds.add(wild)
+    if main_price_fallback_wilds:
+        logger.info(
+            "Для товара в пути без положительной цены в card_data применена "
+            "цена из MAIN (tested), колонка M | wild_count=%s",
+            len(main_price_fallback_wilds),
+        )
 
     purchase_prices = Database.read_sql_to_dataframe(
         text(query_in_transit_purchase_prices),
@@ -481,7 +497,7 @@ def _get_order_goods_totals(
     if not included_wild_count:
         raise ValueError(
             f"Не удалось рассчитать цену клиента для сценария «{scenario_name}»: "
-            "нет положительной цены в card_data и закупочной "
+            "нет положительной цены в card_data, MAIN (tested) и закупочной "
             "цены в «Сопост» "
             "или плане; публикация стоимости остатков прервана."
         )
@@ -845,7 +861,8 @@ def update_wb_fin_model_report() -> None:
     пересчитывается в рубли, кроме ZILOL FAYZ INVEST; себестоимость берётся
     из `cost_price` на дату последнего снимка WB, а при отсутствии цены —
     из «Сопост». Клиентская цена берётся из `card_data` после процентной
-    скидки или резервных закупочных цен.
+    скидки, при её отсутствии — из MAIN (tested), затем из резервных
+    закупочных цен.
     Все величины записываются в лист «Стоимость остатков» одним обновлением.
     Лист «Фин отчет управл» задача не изменяет: его суммы пользователь
     подтягивает формулами.
@@ -868,11 +885,19 @@ def update_wb_fin_model_report() -> None:
         spreadsheet_id=unit_spreadsheet_id,
         required_access="читателя",
     )
+    main_client_price_by_wild: dict[str, float] = {}
+    for wild, price in stock_view[["Товар", "Цена для клиента"]].itertuples(
+        index=False, name=None
+    ):
+        parsed_price = _parse_finite_number(price)
+        if parsed_price is not None and parsed_price > 0:
+            main_client_price_by_wild[str(wild).strip()] = parsed_price
     costs_by_wild = _get_order_goods_totals(
         unit_connection.table,
         statuses={"в пути"},
         scenario_name="товара в пути до склада ВВТ",
         snapshot_date=snapshot_date,
+        main_client_price_by_wild=main_client_price_by_wild,
     )
     stock_view = add_in_transit_costs(stock_view, costs_by_wild)
     publish_stock_cost_view(stock_view)
