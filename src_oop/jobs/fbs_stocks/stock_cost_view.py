@@ -17,8 +17,8 @@ from src_oop.jobs.fbs_stocks.config import (
 
 logger = logging.getLogger(__name__)
 
-# Порядок и подписи повторяют исходную витрину WMS остатки!P2:AE2.
-STOCK_COST_COLUMNS = [
+# Существующие поля повторяют витрину WMS остатки!P2:AE2; они нужны для проверки старой шапки.
+STOCK_COST_BASE_COLUMNS = [
     "Товар",
     "Наименование",
     "Закупочная цена",
@@ -36,6 +36,12 @@ STOCK_COST_COLUMNS = [
     "В пути от клиента",
     "Стоимость В пути ОТ клиента",
 ]
+STOCK_COST_COLUMNS = STOCK_COST_BASE_COLUMNS + [
+    "Стоимость свободного остатка по цене для клиента",
+    "Стоимость остатков ФБО по цене для клиента",
+    "Стоимость в пути к клиенту по цене для клиента",
+    "Стоимость в пути от клиента по цене для клиента",
+]
 
 
 def _cell(rows: Sequence[Sequence[object]], index: int, column: int = 0) -> object:
@@ -50,12 +56,13 @@ def _cell(rows: Sequence[Sequence[object]], index: int, column: int = 0) -> obje
     return rows[index][column]
 
 
-def _number(value: object) -> Decimal:
+def _number(value: object, *, sheet: str, cell: str, article: str = "") -> Decimal:
     """Приводит число из Google Sheets к Decimal для расчёта стоимости.
 
     Пустые ячейки считаются нулём, как при умножении и SUMIFS в исходных
     формулах. Некорректное непустое число прерывает публикацию витрины,
-    чтобы финансовые суммы не были молча занижены.
+    чтобы финансовые суммы не были молча занижены. В ошибке указываются лист,
+    ячейка и артикул, но не содержимое ячейки: оно может быть чувствительным.
     """
 
     if value is None or value == "":
@@ -64,7 +71,12 @@ def _number(value: object) -> Decimal:
     try:
         return Decimal(normalized)
     except InvalidOperation as error:
-        raise ValueError(f"Некорректное числовое значение в источнике остатков: {value!r}") from error
+        article_context = f", артикул={article!r}" if article else ""
+        raise ValueError(
+            "Некорректное числовое значение в источнике остатков: "
+            f"лист={sheet!r}, ячейка={cell!r}{article_context}, "
+            f"тип={type(value).__name__}."
+        ) from error
 
 
 def build_stock_cost_view(
@@ -73,13 +85,20 @@ def build_stock_cost_view(
     sopost_rows: Sequence[Sequence[object]],
     fbo_rows: Sequence[Sequence[object]],
 ) -> pd.DataFrame:
-    """Воспроизводит расчёт WMS остатки!P:AE без формул Google Sheets.
+    """Воспроизводит расчёт WMS остатки!P:AE и дополняет стоимостью по цене клиента.
 
     Порядок товаров и первое совпадение по основным полям берутся из
-    `MAIN (tested)`; клиентская цена усредняется по всем строкам товара.
-    Цена без НДС ищется сначала по последнему совпадению в `Лист111` E:F,
-    затем G:H, затем по первому совпадению в `Сопост` E:F. Остатки ФБО и
-    количества в пути берутся из первого совпадения листа «Остатки ФБО».
+    `MAIN (tested)`; клиентская цена усредняется только по числовым значениям
+    колонки M. Текст в M пропускается, а при отсутствии числовых цен берётся 0.
+    Нечисловая закупочная цена в H первой строки товара также заменяется на
+    ноль без подстановки цены из дубля; количество и другие поля сохраняются.
+    Цена без НДС ищется сначала по последнему совпадению в `Лист111` E5:F,
+    затем G:H, затем по первому совпадению в `Сопост` E:F. Значение цены
+    разбирается только после совпадения артикула, как в XLOOKUP: текстовые
+    поля других строк не являются ошибкой. Остатки ФБО и количества в пути
+    берутся из первого совпадения листа «Остатки ФБО».
+    Новые стоимости свободного остатка, ФБО и товара в пути считаются как
+    соответствующее количество, умноженное на среднюю цену для клиента.
     """
 
     if len(main_ranges) != 5:
@@ -89,57 +108,105 @@ def build_stock_cost_view(
     )
     free_stocks = main_ranges[4]
 
-    no_vat_primary: dict[str, Decimal] = {}
-    no_vat_receipts: dict[str, Decimal] = {}
-    for row in price_rows:
+    no_vat_primary: dict[str, tuple[object, int]] = {}
+    no_vat_receipts: dict[str, tuple[object, int]] = {}
+    for index, row in enumerate(price_rows, start=5):
         primary_code = str(_cell([row], 0, 0)).strip()
         receipts_code = str(_cell([row], 0, 2)).strip()
         if primary_code:
-            no_vat_primary[primary_code] = _number(_cell([row], 0, 1))
+            no_vat_primary[primary_code] = (_cell([row], 0, 1), index)
         if receipts_code:
-            no_vat_receipts[receipts_code] = _number(_cell([row], 0, 3))
+            no_vat_receipts[receipts_code] = (_cell([row], 0, 3), index)
 
-    no_vat_sopost: dict[str, Decimal] = {}
-    for row in sopost_rows:
+    no_vat_sopost: dict[str, tuple[object, int]] = {}
+    for index, row in enumerate(sopost_rows, start=2):
         code = str(_cell([row], 0)).strip()
         if code and code not in no_vat_sopost:
-            no_vat_sopost[code] = _number(_cell([row], 0, 1))
+            no_vat_sopost[code] = (_cell([row], 0, 1), index)
 
     fbo_by_article: dict[str, tuple[Decimal, Decimal, Decimal]] = {}
-    for row in fbo_rows:
+    for index, row in enumerate(fbo_rows, start=2):
         code = str(_cell([row], 0)).strip()
         if code and code not in fbo_by_article:
             fbo_by_article[code] = (
-                _number(_cell([row], 0, 2)),
-                _number(_cell([row], 0, 3)),
-                _number(_cell([row], 0, 4)),
+                _number(_cell([row], 0, 2), sheet="Остатки ФБО", cell=f"C{index}", article=code),
+                _number(_cell([row], 0, 3), sheet="Остатки ФБО", cell=f"D{index}", article=code),
+                _number(_cell([row], 0, 4), sheet="Остатки ФБО", cell=f"E{index}", article=code),
             )
 
     customer_totals: dict[str, Decimal] = {}
     customer_counts: dict[str, int] = {}
+    invalid_customer_price_count = 0
+    invalid_customer_price_cells: list[str] = []
     for index, article_row in enumerate(articles):
         code = str(_cell([article_row], 0)).strip()
         raw_price = _cell(customer_prices, index)
         if code and raw_price not in ("", None):
-            customer_totals[code] = customer_totals.get(code, Decimal(0)) + _number(raw_price)
+            cell = f"M{index + 2}"
+            try:
+                price = _number(
+                    raw_price, sheet="MAIN (tested)", cell=cell, article=code
+                )
+            except ValueError:
+                invalid_customer_price_count += 1
+                if len(invalid_customer_price_cells) < 10:
+                    invalid_customer_price_cells.append(cell)
+                continue
+            customer_totals[code] = customer_totals.get(code, Decimal(0)) + price
             customer_counts[code] = customer_counts.get(code, 0) + 1
+    if invalid_customer_price_count:
+        logger.warning(
+            "При расчёте цены для клиента пропущены нечисловые ячейки "
+            "MAIN (tested), колонка M: всего=%s, первые_ячейки=%s. "
+            "Расчёт витрины продолжается.",
+            invalid_customer_price_count,
+            ", ".join(invalid_customer_price_cells),
+        )
 
     output: list[list[object]] = []
     seen: set[str] = set()
+    invalid_purchase_price_count = 0
+    invalid_purchase_price_cells: list[str] = []
     for index, article_row in enumerate(articles):
         code = str(_cell([article_row], 0)).strip()
         if not code or code in seen:
             continue
         seen.add(code)
-        purchase_price = _number(_cell(names_and_prices, index, 1))
+        purchase_cell = f"H{index + 2}"
+        try:
+            purchase_price = _number(
+                _cell(names_and_prices, index, 1),
+                sheet="MAIN (tested)", cell=purchase_cell, article=code,
+            )
+        except ValueError:
+            purchase_price = Decimal(0)
+            invalid_purchase_price_count += 1
+            if len(invalid_purchase_price_cells) < 10:
+                invalid_purchase_price_cells.append(purchase_cell)
         customer_price = customer_totals.get(code, Decimal(0)) / customer_counts.get(code, 1)
-        physical = _number(_cell(fbs_stocks, index))
-        free = _number(_cell(free_stocks, index))
-        no_vat_price = no_vat_primary.get(code, Decimal(0))
-        if not no_vat_price:
-            no_vat_price = no_vat_receipts.get(code, Decimal(0))
-        if not no_vat_price:
-            no_vat_price = no_vat_sopost.get(code, Decimal(0))
+        physical = _number(
+            _cell(fbs_stocks, index),
+            sheet="MAIN (tested)", cell=f"AX{index + 2}", article=code,
+        )
+        free = _number(
+            _cell(free_stocks, index),
+            sheet="MAIN (tested)", cell=f"AY{index + 2}", article=code,
+        )
+        no_vat_price = Decimal(0)
+        for price_map, sheet, column in (
+            (no_vat_primary, "Лист111", "F"),
+            (no_vat_receipts, "Лист111", "H"),
+            (no_vat_sopost, "Сопост", "F"),
+        ):
+            match = price_map.get(code)
+            if match is None:
+                continue
+            raw_price, source_row = match
+            no_vat_price = _number(
+                raw_price, sheet=sheet, cell=f"{column}{source_row}", article=code
+            )
+            if no_vat_price:
+                break
         fbo, to_client, from_client = fbo_by_article.get(
             code, (Decimal(0), Decimal(0), Decimal(0))
         )
@@ -160,16 +227,59 @@ def build_stock_cost_view(
             float(to_client * purchase_price),
             float(from_client),
             float(from_client * purchase_price),
+            float(free * customer_price),
+            float(fbo * customer_price),
+            float(to_client * customer_price),
+            float(from_client * customer_price),
         ])
+    if invalid_purchase_price_count:
+        logger.warning(
+            "При расчёте закупочной цены пропущены нечисловые ячейки "
+            "MAIN (tested), колонка H: всего=%s, первые_ячейки=%s. "
+            "Для этих товаров цена и зависящие от неё стоимости равны нулю; "
+            "расчёт витрины продолжается.",
+            invalid_purchase_price_count,
+            ", ".join(invalid_purchase_price_cells),
+        )
     return pd.DataFrame(output, columns=STOCK_COST_COLUMNS)
+
+
+def _read_source_range(
+    source: GoogleTabs,
+    sheet_title: str,
+    range_name: str,
+) -> list[list[object]]:
+    """Читает диапазон UNIT с повторами временных ошибок Google Sheets.
+
+    Для расчёта стоимости остатков каждый справочник нужен целиком; при
+    кратковременном обрыве связи повторяется только чтение одного диапазона,
+    а не уже выполненные чтения и не запись итоговой витрины.
+    """
+
+    worksheet = source.execute_with_retry(
+        f"открытие листа {sheet_title} для стоимости остатков",
+        source.table.worksheet,
+        sheet_title,
+    )
+    return source.execute_with_retry(
+        f"чтение {sheet_title}!{range_name} для стоимости остатков",
+        worksheet.get,
+        range_name,
+        value_render_option="UNFORMATTED_VALUE",
+        pad_values=True,
+    )
 
 
 def update_stock_cost_view() -> None:
     """Публикует рассчитанную на бэке витрину в «Стоимость остатков» с A1.
 
     Читает только нужные диапазоны четырёх листов UNIT, а не готовые
-    формулы `WMS остатки`. После расчёта заменяет целевой лист целиком,
-    убирая устаревшие строки. Пустой результат не перезаписывает лист.
+    формулы `WMS остатки`. Чтение каждого диапазона повторяется при временных
+    сетевых ошибках и ответах 429/5xx; ошибки данных не повторяются. После
+    расчёта при необходимости расширяет целевой лист и заменяет его данные
+    целиком, убирая устаревшие строки. При переходе разрешает прежнюю шапку
+    из 16 показателей; новые поля записывает перед `updated_at`. Пустой
+    результат лист не перезаписывает.
     """
 
     source = GoogleTabs(
@@ -177,31 +287,44 @@ def update_stock_cost_view() -> None:
         sheet_title="MAIN (tested)",
         spreadsheet_id=UNIT_FBO_SPREADSHEET_ID,
     )
-    main_ranges = source.sheet_title.batch_get(
+    main_ranges = source.execute_with_retry(
+        "чтение колонок MAIN для стоимости остатков",
+        source.sheet_title.batch_get,
         ["C2:C", "G2:H", "M2:M", "AX2:AX", "AY2:AY"],
         value_render_option="UNFORMATTED_VALUE",
     )
-    price_rows = source.table.worksheet("Лист111").get(
-        "E2:H", value_render_option="UNFORMATTED_VALUE"
-    )
-    sopost_rows = source.table.worksheet("Сопост").get(
-        "E2:F", value_render_option="UNFORMATTED_VALUE"
-    )
-    fbo_rows = source.table.worksheet("Остатки ФБО").get(
-        "A2:E", value_render_option="UNFORMATTED_VALUE"
-    )
+    price_rows = _read_source_range(source, "Лист111", "E5:H")
+    sopost_rows = _read_source_range(source, "Сопост", "E2:F")
+    fbo_rows = _read_source_range(source, "Остатки ФБО", "A2:E")
     dataframe = build_stock_cost_view(main_ranges, price_rows, sopost_rows, fbo_rows)
     if dataframe.empty:
         logger.warning("Витрина стоимости остатков пуста: целевой лист не изменён.")
         return
 
     target = GoogleTabs(
-        table_title="Анализ_фин_отчетов_Вектор",
+        table_title="Модель фин отчетов",
         sheet_title=STOCK_COST_SHEET_TITLE,
         spreadsheet_id=STOCK_COST_SPREADSHEET_ID,
     )
-    headers = target.sheet_title.row_values(1)
-    if headers and headers not in (STOCK_COST_COLUMNS, STOCK_COST_COLUMNS + ["updated_at"]):
+    headers = target.execute_with_retry(
+        "чтение заголовков листа Стоимость остатков",
+        target.sheet_title.row_values,
+        1,
+    )
+    allowed_headers = (
+        STOCK_COST_BASE_COLUMNS,
+        STOCK_COST_BASE_COLUMNS + ["updated_at"],
+        STOCK_COST_COLUMNS,
+        STOCK_COST_COLUMNS + ["updated_at"],
+    )
+    if headers and headers not in allowed_headers:
         raise ValueError("Лист 'Стоимость остатков' не обновлён: заголовки не совпадают с витриной.")
+    required_rows = len(dataframe.index) + 1
+    if target.sheet_title.row_count < required_rows:
+        target.execute_with_retry(
+            "расширение листа Стоимость остатков для полной витрины",
+            target.sheet_title.resize,
+            rows=required_rows,
+        )
     target.set_df_to_google(dataframe)
     logger.info("Витрина стоимости остатков обновлена: товаров=%s.", len(dataframe.index))
