@@ -361,7 +361,7 @@ TASKS: Dict[str, Dict[str, Any]] = {
     },
     "update_wb_fin_model_report": {
         "func": smart_run(update_wb_fin_model_report),
-        "desc": "UNIT: количества FBS/ФБО и цены; PostgreSQL `cost_price`; заказы в пути до ВВТ → «Модель фин отчетов», лист «Стоимость остатков»: стоимость всех остатков и товара в пути по артикулам, без записи в «Фин отчет управл»",
+        "desc": "UNIT: количества FBS/ФБО и закупочные цены; PostgreSQL `card_data` (цена после скидки) и `cost_price`; заказы в пути до ВВТ → «Модель фин отчетов», лист «Стоимость остатков»: стоимость всех остатков и товара в пути по артикулам, без записи в «Фин отчет управл»",
     },
     "run_system_penalties_analysis": {
         "func": smart_run(run_system_penalties_analysis),
