@@ -18,7 +18,6 @@ from src_oop.jobs.fbs_stocks.config import (
     UNIT_FBO_SPREADSHEET_ID,
 )
 from src_oop.jobs.fbs_stocks.service import FBSStocksService
-from src_oop.jobs.fbs_stocks.stock_cost_view import update_stock_cost_view
 from src_oop.jobs.fbs_stocks.telegram.models import FBSJobFailureContext
 from src_oop.jobs.fbs_stocks.telegram.notifier import FBSStocksTelegramNotifier
 
@@ -210,18 +209,19 @@ def _update_fbo_stocks_in_unit() -> bool:
 
 
 def update_stocks_in_unit() -> None:
-    """Обновляет FBS, ФБО и рассчитанную витрину стоимости остатков.
+    """Обновляет фактические количества FBS и снимок ФБО в UNIT.
 
     FBS-этап получает фактические остатки через WB API и обновляет основную
     колонку UNIT. Независимый ФБО-этап читает снимок PostgreSQL и перезаписывает
     лист «Остатки ФБО». Оба этапа выполняются даже при сбое одного из них;
     ошибки возвращаются вызывающему коду после завершения второго этапа.
-    Если оба обновления прошли успешно и ФБО не пусто, по данным UNIT рассчитывается
-    витрина `WMS остатки!P:AE` и публикуется в финансовый анализ с A1.
+    Расчёт стоимости всех видов остатков выполняется отдельно финансовой
+    задачей `update_wb_fin_model_report`, чтобы этот запуск отвечал только
+    за актуальность исходных количеств.
     """
 
     async def run_both() -> None:
-        """Запускает оба источника остатков, не блокируя FBS во время чтения БД.
+        """Запускает оба источника количеств, не блокируя FBS чтением БД.
 
         Для общего сценария UNIT важно попробовать обновить оба листа, даже
         если WB API или PostgreSQL/Google Sheets временно недоступны.
@@ -239,11 +239,9 @@ def update_stocks_in_unit() -> None:
             raise ExceptionGroup("Не удалось обновить FBS и ФБО остатки в UNIT.", errors)
         if results[1] is False:
             logger.warning(
-                "Витрина стоимости остатков не обновлена: текущий снимок ФБО пуст, "
-                "данные FBS уже обновлены."
+                "Снимок ФБО пуст: лист ФБО оставлен без изменений, "
+                "количества FBS уже обновлены."
             )
-            return
-        await asyncio.to_thread(update_stock_cost_view)
 
     asyncio.run(run_both())
 

@@ -146,6 +146,12 @@ ORDER BY s.nm_id;
 """
 
 # Себестоимость заказов в пути по тем же ценам и дате, что у остатков WB.
+query_latest_wb_stock_snapshot_date = """
+SELECT MAX(w.snapshot_date) AS snapshot_date
+FROM wb_stock_2 AS w
+WHERE w.snapshot_date <= CURRENT_DATE;
+"""
+
 query_in_transit_purchase_prices = """
 SELECT
     cp.local_vendor_code,

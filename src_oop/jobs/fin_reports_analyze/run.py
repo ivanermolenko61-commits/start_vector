@@ -1,10 +1,9 @@
 import json
 import logging
 import math
-from datetime import date, datetime
+from datetime import date
 from itertools import zip_longest
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import gspread
 from gspread_dataframe import set_with_dataframe
@@ -14,21 +13,24 @@ from sqlalchemy import text
 from src_oop.core.database import Database
 from src_oop.core.my_gspread import GoogleTabs
 from src_oop.jobs.fin_reports_analyze.repository import FinReportsAnalyze
+from src_oop.jobs.fin_reports_analyze.stock_cost_view import (
+    InTransitCosts,
+    add_in_transit_costs,
+    calculate_stock_cost_view,
+    publish_stock_cost_view,
+)
 from src_oop.storage.google_sheets.google_sheets import fin_rep_analyze
 
 from src_oop.jobs.fin_reports_analyze.queries import (
     query_cash_flow_writeoffs,
     query_deductions_by_month,
     query_in_transit_purchase_prices,
+    query_latest_wb_stock_snapshot_date,
     query_monthly_report,
     query_stock_analyze,
-    query_wb_stock_financial_report,
 )
 
 logger = logging.getLogger(__name__)
-MOSCOW_TZ = ZoneInfo("Europe/Moscow")
-
-
 def _get_google_service_account_email() -> str:
     """Возвращает адрес сервисного аккаунта для инструкции по доступу к отчёту.
 
@@ -243,23 +245,26 @@ def _get_wms_client_prices_by_wild(
 
 def _get_order_goods_totals(
     unit_spreadsheet: gspread.Spreadsheet,
+    client_price_by_wild: dict[str, float | None],
     statuses: set[str],
     scenario_name: str,
     snapshot_date: date,
-) -> tuple[float, float, float]:
-    """Считает цену поставщика, себестоимость и цену клиента товара в пути.
+) -> dict[str, InTransitCosts]:
+    """Считает по каждому wild количество и три стоимости товара в пути.
 
     Бизнес-правила: включаются только строки листа заказов с указанными
     статусами. Цена поставщика считается по «Сумма заказа, RMB»,
     умноженной на «Курс юаня», кроме ZILOL FAYZ INVEST, где сумма уже указана
     в рублях. Себестоимость равна количеству по `wild`, умноженному на среднюю
     `purchase_price` из PostgreSQL `cost_price` на дату снимка WB; отсутствие
-    такой цены даёт нулевой вклад и предупреждение, как для остатков WB.
+    такой цены даёт нулевой вклад и предупреждение в логе.
     Закупочная цена из «Сопост» или плана используется только для резервной
     оценки цены клиента. Она выбирается построчно, чтобы сохранить разные
-    плановые цены одного `wild`. Если цена клиента из WMS отсутствует или не
-    положительна, она рассчитывается как закупочная цена × 2. Строки без цены
-    для такой оценки исключаются только из суммы по цене клиента.
+    плановые цены одного `wild`. Цена клиента берётся из уже рассчитанной
+    витрины «Стоимость остатков», чтобы не читать вчерашнюю публикацию. Если
+    она отсутствует или не положительна,
+    применяется закупочная цена × 2. Строки без цены для такой оценки
+    исключаются только из суммы по цене клиента.
     """
     order_spreadsheet_id = "1fXiijP8vMYv8vEFN1BnnTcqioCT_P2t1tgogi_ATh_8"
     order_worksheet = _open_financial_report_sheet(
@@ -282,6 +287,7 @@ def _get_order_goods_totals(
     )
     first_data_row = order_worksheet.frozen_row_count + 1
     order_lines_by_wild: dict[str, list[tuple[float, float | None, int]]] = {}
+    costs_by_wild: dict[str, InTransitCosts] = {}
     matching_order_row_count = 0
     supplier_price_total = 0.0
     normalized_statuses = {status.strip().casefold() for status in statuses}
@@ -316,9 +322,11 @@ def _get_order_goods_totals(
                 f"для {wild} не указана «Сумма заказа, RMB» "
                 f"в сценарии «{scenario_name}»."
             )
+        costs = costs_by_wild.setdefault(wild, InTransitCosts())
+        costs.quantity += quantity
         if supplier.startswith("zilol"):
             # Для ZILOL сумма заказа уже указана в рублях.
-            supplier_price_total += order_amount
+            supplier_price = order_amount
         else:
             currency_rate = _parse_finite_number(row.get("Курс юаня"))
             if currency_rate is None or currency_rate <= 0:
@@ -327,7 +335,9 @@ def _get_order_goods_totals(
                     f"для {wild} не указан положительный курс юаня "
                     f"в сценарии «{scenario_name}»."
                 )
-            supplier_price_total += order_amount * currency_rate
+            supplier_price = order_amount * currency_rate
+        costs.supplier_price += supplier_price
+        supplier_price_total += supplier_price
         order_lines_by_wild.setdefault(wild, []).append(
             (quantity, planned_purchase_cost, source_row)
         )
@@ -357,9 +367,11 @@ def _get_order_goods_totals(
         purchase_price = purchase_price_by_wild.get(wild) or 0.0
         if not purchase_price and any(quantity for quantity, _, _ in order_lines):
             missing_purchase_price_wilds.add(wild)
-        purchase_cost_total += sum(
+        wild_purchase_cost = sum(
             quantity * purchase_price for quantity, _, _ in order_lines
         )
+        costs_by_wild[wild].purchase_cost += wild_purchase_cost
+        purchase_cost_total += wild_purchase_cost
     if missing_purchase_price_wilds:
         logger.warning(
             "Для части товара в пути нет себестоимости в cost_price на дату "
@@ -372,10 +384,6 @@ def _get_order_goods_totals(
     match_rows = _read_table_rows_by_headers(
         unit_spreadsheet.worksheet("Сопост"),
         ("wild", "Стоимость в закупке (руб.)"),
-    )
-    client_price_rows = _read_table_rows_by_headers(
-        unit_spreadsheet.worksheet("WMS остатки"),
-        ("Товар", "Цена для клиента"),
     )
 
     def build_price_map(
@@ -411,14 +419,6 @@ def _get_order_goods_totals(
         source_name="Сопост",
         required_wilds=set(order_lines_by_wild),
     )
-    client_price_by_wild = build_price_map(
-        client_price_rows,
-        wild_header="Товар",
-        price_header="Цена для клиента",
-        source_name="WMS остатки",
-        required_wilds=set(order_lines_by_wild),
-    )
-
     client_price_total = 0.0
     excluded_wilds: list[str] = []
     excluded_order_lines: list[str] = []
@@ -457,13 +457,16 @@ def _get_order_goods_totals(
                 estimated_client_price_wilds.append(wild)
             else:
                 line_client_price = client_price
-            client_price_total += quantity * line_client_price
+            line_client_total = quantity * line_client_price
+            costs_by_wild[wild].client_price += line_client_total
+            client_price_total += line_client_total
 
     if not included_wild_count:
         raise ValueError(
             f"Не удалось рассчитать цену клиента для сценария «{scenario_name}»: "
-            "нет положительной цены в WMS и закупочной цены в «Сопост» "
-            "или плане; запись финансового отчёта прервана."
+            "нет положительной цены в «Стоимость остатков» и закупочной "
+            "цены в «Сопост» "
+            "или плане; публикация стоимости остатков прервана."
         )
     if excluded_wilds:
         logger.warning(
@@ -515,7 +518,7 @@ def _get_order_goods_totals(
         purchase_cost_total,
         client_price_total,
     )
-    return supplier_price_total, purchase_cost_total, client_price_total
+    return costs_by_wild
 
 
 def _get_supplier_debt_by_order_status(order_status: str) -> float:
@@ -818,315 +821,55 @@ def update_stock_analyze():
 
 
 def update_wb_fin_model_report() -> None:
-    """Обновляет остатки ВВТ, три категории WB и финансовую витрину.
+    """Рассчитывает стоимость всех остатков и товара в пути для финмодели.
 
-    Бизнес-сценарий: читает количество, себестоимость и цену продаж остатков
-    склада ВВТ из итогов WMS с повтором при временной ошибке Google Sheets.
-    Затем рассчитывает цену поставщика товара в пути до склада ВВТ
-    по сумме заказа с пересчётом в рубли, кроме ZILOL FAYZ INVEST. Его
-    себестоимость считает по тем же ценам `cost_price` и дате снимка, что и
-    остатки WB; цену клиента берёт из WMS, а при её
-    отсутствии оценивает по себестоимости из «Сопост» или плану, затем
-    распределяет последний доступный снимок WB по остаткам всех складов,
-    пути к клиенту и пути от клиента, включая «Склад WB РФ».
-    Для каждой категории количество и себестоимость берутся из PostgreSQL;
-    клиентская цена — из PostgreSQL или, если она
-    отсутствует или не положительна, из WMS по wild. Без обеих клиентских
-    цен товар учитывается с нулевой клиентской стоимостью и предупреждением.
-    Чтение клиентских цен WMS повторяется при временной ошибке сети.
-    Обновляет количество и стоимости остатков, а также цену поставщика,
-    себестоимость и цену клиента товара в пути в соответствующих колонках.
-    Итог активов учитывает себестоимость товара в пути. Задолженность
-    поставщикам, этапы платёжного календаря и итог задолженности не изменяет.
+    Бизнес-сценарий: по актуальным листам UNIT формирует поартикульную
+    витрину FBS и ФБО, затем читает заказы «в пути» до ВВТ. Цена поставщика
+    пересчитывается в рубли, кроме ZILOL FAYZ INVEST; себестоимость берётся
+    из `cost_price` на дату последнего снимка WB, а клиентская цена — из
+    свежего расчёта или резервных закупочных цен. Все величины записываются
+    в лист «Стоимость остатков» одним обновлением. Лист «Фин отчет управл»
+    задача больше не изменяет: его суммы пользователь подтягивает формулами.
     """
-    dataframe = Database.read_sql_to_dataframe(query_wb_stock_financial_report)
-    if dataframe.empty:
-        raise ValueError("Запрос остатков WB не вернул итоговые суммы.")
 
-    required_wb_columns = {
-        "local_vendor_code",
-        "quantity",
-        "in_way_to_client",
-        "in_way_from_client",
-        "average_purchase_price",
-        "discounted_price",
-    }
-    missing_wb_columns = required_wb_columns - set(dataframe.columns)
-    if missing_wb_columns:
-        raise ValueError(
-            "Запрос остатков WB не вернул обязательные поля для расчёта: "
-            f"{', '.join(sorted(missing_wb_columns))}."
-        )
+    stock_view = calculate_stock_cost_view()
+    if stock_view is None:
+        return
+    snapshot_rows = Database.read_sql_to_dataframe(
+        query_latest_wb_stock_snapshot_date
+    )
+    if snapshot_rows.empty or snapshot_rows["snapshot_date"].isna().all():
+        raise ValueError("Не найдена дата снимка WB для себестоимости товара в пути.")
+    snapshot_date = snapshot_rows["snapshot_date"].iloc[0]
 
     unit_spreadsheet_id = "1bvZLSNb-CdWzuyBScL6C6x2fw--U1F8BD9PY4krElc4"
     unit_connection = _open_financial_report_sheet(
         table_title="UNIT 2.0 (tested)",
-        sheet_title="WMS остатки",
+        sheet_title="Сопост",
         spreadsheet_id=unit_spreadsheet_id,
         required_access="читателя",
     )
-    (
-        warehouse_quantity,
-        warehouse_purchase_cost,
-        warehouse_client_price,
-    ) = unit_connection.execute_with_retry(
-        "чтение итогов остатков склада ВВТ из WMS",
-        _get_wms_stock_totals,
-        unit_connection.sheet_title,
-    )
-    wms_client_prices = unit_connection.execute_with_retry(
-        "чтение клиентских цен WMS для трёх категорий WB",
-        _get_wms_client_prices_by_wild,
-        unit_connection.sheet_title,
-        required_wilds={
-            str(wild).strip()
-            for wild in dataframe["local_vendor_code"].dropna()
-            if str(wild).strip()
-        },
-    )
-    # Каждая колонка количества WB соответствует отдельной строке витрины.
-    wb_quantity_columns = {
-        "Остатки на ВБ (все склады)": "quantity",
-        "Остатки на ВБ (в пути до клиента)": "in_way_to_client",
-        "Остатки на ВБ (в пути от клиента)": "in_way_from_client",
+    client_price_by_wild = {
+        str(wild).strip(): _parse_finite_number(price)
+        for wild, price in stock_view[["Товар", "Цена для клиента"]].itertuples(
+            index=False, name=None
+        )
     }
-    wb_quantity_totals = {label: 0.0 for label in wb_quantity_columns}
-    wb_cost_totals = {label: 0.0 for label in wb_quantity_columns}
-    wb_client_totals = {label: 0.0 for label in wb_quantity_columns}
-    fallback_price_wilds: set[str] = set()
-    unavailable_client_price_wilds: set[str] = set()
-    for values in (
-        dataframe[
-            [
-                "local_vendor_code",
-                *wb_quantity_columns.values(),
-                "average_purchase_price",
-                "discounted_price",
-            ]
-        ].itertuples(index=False, name=None)
-    ):
-        wild = str(values[0] or "").strip()
-        purchase_price = _parse_finite_number(values[-2]) or 0.0
-        wb_price = _parse_finite_number(values[-1])
-        wms_price = wms_client_prices.get(wild)
-        client_price = wb_price if wb_price is not None and wb_price > 0 else wms_price
-        for (label, _), quantity_value in zip(
-            wb_quantity_columns.items(), values[1:-2], strict=True
-        ):
-            quantity = _parse_finite_number(quantity_value) or 0.0
-            wb_quantity_totals[label] += quantity
-            wb_cost_totals[label] += quantity * purchase_price
-            if client_price is not None and client_price > 0:
-                wb_client_totals[label] += quantity * client_price
-                if wb_price is None or wb_price <= 0:
-                    fallback_price_wilds.add(wild)
-            elif quantity:
-                unavailable_client_price_wilds.add(wild or "(пустой wild)")
-
-    if fallback_price_wilds:
-        logger.info(
-            "Для WB применена цена за штуку из WMS там, где цена WB "
-            "отсутствует или не положительна | wild_count=%s",
-            len(fallback_price_wilds),
-        )
-    if unavailable_client_price_wilds:
-        logger.warning(
-            "Для части остатков WB нет положительной цены ни в prices_data, "
-            "ни в WMS; эти wild учтены с нулевой ценой, расчёт продолжается | "
-            "wild_count=%s | wild=%s",
-            len(unavailable_client_price_wilds),
-            ", ".join(sorted(unavailable_client_price_wilds)),
-        )
-    logger.info(
-        "Рассчитаны три категории остатков WB по всем складам | "
-        "stock_qty=%.0f | to_client_qty=%.0f | from_client_qty=%.0f",
-        *wb_quantity_totals.values(),
-    )
-    (
-        in_transit_supplier_price,
-        in_transit_purchase_cost,
-        in_transit_client_price,
-    ) = _get_order_goods_totals(
+    costs_by_wild = _get_order_goods_totals(
         unit_connection.table,
+        client_price_by_wild,
         statuses={"в пути"},
         scenario_name="товара в пути до склада ВВТ",
-        snapshot_date=dataframe["snapshot_date"].iloc[0],
+        snapshot_date=snapshot_date,
     )
-    spreadsheet_id = "1Cqr7pb0RKglLgQAc00o8bj5jiL14G1qOD_dSAWrpD2Y"
-    worksheet_name = "Фин отчет управл"
+    stock_view = add_in_transit_costs(stock_view, costs_by_wild)
+    publish_stock_cost_view(stock_view)
     logger.info(
-        "Получены категории остатков WB для управленческого отчёта | "
-        "snapshot=%s",
-        dataframe["snapshot_date"].iloc[0],
-    )
-
-    google_connect = _open_financial_report_sheet(
-        table_title="Модель фин отчетов",
-        sheet_title=worksheet_name,
-        spreadsheet_id=spreadsheet_id,
-        required_access="редактора",
-    )
-    worksheet = google_connect.sheet_title
-    warehouse_label = "Остатки на складе ВВТ Вектор"
-    in_transit_label = "Товар в пути до склада ВВТ Вектор по цене поставщика"
-    total_assets_label = "Всего активы"
-    warehouse_label_cell = worksheet.find(warehouse_label)
-    in_transit_label_cell = worksheet.find(in_transit_label)
-    wb_label_cells = {
-        label: worksheet.find(label) for label in wb_quantity_columns
-    }
-    total_assets_label_cell = worksheet.find(total_assets_label)
-    supplier_price_cell = worksheet.find("по цене поставщика")
-    quantity_cell = worksheet.find("количество")
-    cost_cell = worksheet.find("по себестоимости")
-    sales_cell = worksheet.find("по цене продаж")
-    if (
-        warehouse_label_cell is None
-        or in_transit_label_cell is None
-        or any(cell is None for cell in wb_label_cells.values())
-        or total_assets_label_cell is None
-        or supplier_price_cell is None
-        or quantity_cell is None
-        or cost_cell is None
-        or sales_cell is None
-    ):
-        raise ValueError(
-            "На листе управленческого отчёта не найдена строка остатков ВВТ "
-            "или одна из трёх строк остатков WB, строка товара в пути, "
-            "итог активов или один из целевых заголовков."
-        )
-    supplier_in_transit_address = rowcol_to_a1(
-        in_transit_label_cell.row, supplier_price_cell.col
-    )
-    cost_in_transit_address = rowcol_to_a1(
-        in_transit_label_cell.row, cost_cell.col
-    )
-    assets_total_address = rowcol_to_a1(
-        total_assets_label_cell.row, cost_cell.col
-    )
-    assets_total_cell = google_connect.execute_with_retry(
-        "чтение формулы итога активов управленческого отчёта",
-        worksheet.acell,
-        assets_total_address,
-        value_render_option="FORMULA",
-    )
-    assets_total_formula = assets_total_cell.value or ""
-    asset_terms = assets_total_formula.removeprefix("=").split("+")
-    if not assets_total_formula.startswith("="):
-        raise ValueError("В строке «Всего активы» не найдена формула себестоимости.")
-    if supplier_in_transit_address in asset_terms:
-        asset_terms[asset_terms.index(supplier_in_transit_address)] = (
-            cost_in_transit_address
-        )
-    elif cost_in_transit_address not in asset_terms:
-        raise ValueError(
-            "Формула «Всего активы» не содержит ссылку на товар в пути "
-            "в колонке по себестоимости или по цене поставщика."
-        )
-    for cell in wb_label_cells.values():
-        wb_cost_address = rowcol_to_a1(cell.row, cost_cell.col)
-        if wb_cost_address not in asset_terms:
-            asset_terms.append(wb_cost_address)
-    warehouse_cost_address = rowcol_to_a1(
-        warehouse_label_cell.row, cost_cell.col
-    )
-    if warehouse_cost_address not in asset_terms:
-        asset_terms.append(warehouse_cost_address)
-    assets_total_formula = "=" + "+".join(asset_terms)
-    sales_total_address = rowcol_to_a1(
-        total_assets_label_cell.row, sales_cell.col
-    )
-    sales_total_cell = google_connect.execute_with_retry(
-        "чтение формулы итога активов по цене продаж",
-        worksheet.acell,
-        sales_total_address,
-        value_render_option="FORMULA",
-    )
-    sales_total_formula = sales_total_cell.value or ""
-    if not sales_total_formula.startswith("="):
-        raise ValueError("В строке «Всего активы» не найдена формула цены продаж.")
-    sales_terms = sales_total_formula.removeprefix("=").split("+")
-    for cell in wb_label_cells.values():
-        wb_sales_address = rowcol_to_a1(cell.row, sales_cell.col)
-        if wb_sales_address not in sales_terms:
-            sales_terms.append(wb_sales_address)
-    warehouse_sales_address = rowcol_to_a1(
-        warehouse_label_cell.row, sales_cell.col
-    )
-    if warehouse_sales_address not in sales_terms:
-        sales_terms.append(warehouse_sales_address)
-    sales_total_formula = "=" + "+".join(sales_terms)
-    target_ranges = [
-        {
-            "range": (
-                f"{rowcol_to_a1(cell.row, cost_cell.col)}:"
-                f"{rowcol_to_a1(cell.row, sales_cell.col)}"
-            ),
-            "values": [[wb_cost_totals[label], wb_client_totals[label]]],
-        }
-        for label, cell in wb_label_cells.items()
-    ]
-    target_ranges.extend(
-        {
-            "range": rowcol_to_a1(cell.row, quantity_cell.col),
-            "values": [[wb_quantity_totals[label]]],
-        }
-        for label, cell in wb_label_cells.items()
-    )
-    target_ranges.extend([
-        {
-            "range": rowcol_to_a1(warehouse_label_cell.row, quantity_cell.col),
-            "values": [[warehouse_quantity]],
-        },
-        {
-            "range": f"{warehouse_cost_address}:{warehouse_sales_address}",
-            "values": [[warehouse_purchase_cost, warehouse_client_price]],
-        },
-    ])
-    target_ranges.extend([
-        {
-            "range": supplier_in_transit_address,
-            "values": [[in_transit_supplier_price]],
-        },
-        {
-            "range": cost_in_transit_address,
-            "values": [[in_transit_purchase_cost]],
-        },
-        {
-            "range": rowcol_to_a1(in_transit_label_cell.row, sales_cell.col),
-            "values": [[in_transit_client_price]],
-        },
-        {
-            "range": assets_total_address,
-            "values": [[assets_total_formula]],
-        },
-        {
-            "range": sales_total_address,
-            "values": [[sales_total_formula]],
-        },
-    ])
-    execution_timestamp = datetime.now(MOSCOW_TZ).strftime("%d.%m.%Y %H:%M:%S")
-    target_ranges.append(
-        {
-            "range": "A1",
-            "values": [[
-                "*данные на текущую дату\n"
-                f"Дата и время исполнения скрипта: {execution_timestamp} МСК"
-            ]],
-        }
-    )
-    google_connect._execute_google_write_with_retry(
-        operation_name="обновление остатков ВВТ, трёх категорий WB и товара в пути",
-        func=worksheet.batch_update,
-        data=target_ranges,
-        value_input_option="USER_ENTERED",
-    )
-    logger.info(
-        "Финансовые показатели записаны в управленческий отчёт | "
-        "warehouse_row=%s | wb_rows=%s | in_transit_row=%s",
-        warehouse_label_cell.row,
-        ",".join(str(cell.row) for cell in wb_label_cells.values()),
-        in_transit_label_cell.row,
+        "Обновлена витрина стоимости остатков для финмодели | "
+        "snapshot=%s | stock_rows=%s | in_transit_wilds=%s",
+        snapshot_date,
+        len(stock_view.index),
+        len(costs_by_wild),
     )
 
 # python -m src_oop.jobs.fin_reports_analyze.run
