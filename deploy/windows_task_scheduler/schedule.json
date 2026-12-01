@@ -3,6 +3,7 @@
   "tasks": [
     {"name": "assembly_status_model_run", "schedule": "every 5 minutes"},
     {"name": "advert_info", "schedule": "daily at 06:00"},
+    {"name": "ozon_unit_costs_run", "schedule": "daily at 06:00"},
     {"name": "advert_spend", "schedule": "every 2 hours, starting 00:00"},
     {"name": "advert_stat", "schedule": "daily at 03:00 and 07:00"},
     {"name": "orders_report_today", "schedule": "daily at 06:30"},

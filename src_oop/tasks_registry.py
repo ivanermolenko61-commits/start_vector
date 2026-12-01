@@ -90,6 +90,7 @@ from src_oop.jobs.assembly_market_sheets.run import (
 )
 from src_oop.jobs.orders_articles_analyze.run import orders_article_analyze_run
 from src_oop.jobs.orders_feed.run import order_feed
+from src_oop.jobs.ozon_unit_costs import ozon_unit_costs_run
 from src_oop.jobs.orders.run import orders
 from src_oop.jobs.purchase_price_update.run import purchase_price_update_run
 from src_oop.jobs.returns_to_customers.run import returns_to_customers
@@ -122,6 +123,11 @@ def smart_run(func: Callable):
 
 
 TASKS: Dict[str, Dict[str, Any]] = {
+    # Маркетплейс Ozon: плановые расходы товаров для юнит экономики.
+    "ozon_unit_costs_run": {
+        "func": smart_run(ozon_unit_costs_run),
+        "desc": "Ozon Seller API → PostgreSQL `ozon_unit_cost_snapshots`: дневной снимок цен и расходов FBO/FBS",
+    },
     # Маркетплейс WB: реклама и ежедневные оперативные отчеты.
     "assembly_status_model_run": {
         "func": smart_run(assembly_status_model_run),
@@ -355,7 +361,7 @@ TASKS: Dict[str, Dict[str, Any]] = {
     },
     "update_wb_fin_model_report": {
         "func": smart_run(update_wb_fin_model_report),
-        "desc": "PostgreSQL `wb_stock_2`, `prices_data`, `article`, `cost_price`; Google Sheets «Расчет поставки Китай_по обороту», лист «Заказы белые ТЕСТ»; Google Sheets «UNIT 2.0 (tested)», листы «Сопост» и «WMS остатки» → Google Sheets «Модель фин отчетов», лист «Фин отчет управл»: количество и стоимость остатков склада ВВТ, три категории WB по всем складам, товар в пути до ВВТ по цене поставщика, себестоимости и цене продаж",
+        "desc": "UNIT: количества FBS/ФБО и цены; PostgreSQL `cost_price`; заказы в пути до ВВТ → «Модель фин отчетов», лист «Стоимость остатков»: стоимость всех остатков и товара в пути по артикулам, без записи в «Фин отчет управл»",
     },
     "run_system_penalties_analysis": {
         "func": smart_run(run_system_penalties_analysis),
@@ -412,7 +418,7 @@ TASKS: Dict[str, Dict[str, Any]] = {
     },
     "update_stocks_in_unit": {
         "func": smart_run(update_stocks_in_unit),
-        "desc": "WB API → UNIT, поле «ФБС общий остаток»; PostgreSQL `wb_stock_2` → лист «Остатки ФБО»; расчёт UNIT WMS P:AE → «Анализ_фин_отчетов_Вектор», лист «Стоимость остатков»",
+        "desc": "WB API → UNIT, поле «ФБС общий остаток»; PostgreSQL `wb_stock_2` → UNIT, лист «Остатки ФБО»: только обновление количеств для финансовой витрины",
     },
     "apply_new_fbs_stocks_from_unit": {
         "func": smart_run(apply_new_fbs_stocks_from_unit),
