@@ -10,31 +10,34 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from sqlalchemy import text
 
+from src_oop.core.database import Database
 from src_oop.core.my_gspread import GoogleTabs
 from src_oop.jobs.fbs_stocks.config import UNIT_FBO_SPREADSHEET_ID
+from src_oop.jobs.fin_reports_analyze.queries import query_card_client_prices
 
 logger = logging.getLogger(__name__)
 STOCK_COST_SPREADSHEET_ID = "1Cqr7pb0RKglLgQAc00o8bj5jiL14G1qOD_dSAWrpD2Y"
 STOCK_COST_SHEET_TITLE = "Стоимость остатков"
 
-# Существующие поля повторяют витрину WMS остатки!P2:AE2; они нужны для проверки старой шапки.
+# Эти названия задают порядок выходных колонок и проверку шапки финмодели.
 STOCK_COST_BASE_COLUMNS = [
     "Товар",
     "Наименование",
     "Закупочная цена",
     "Цена для клиента",
-    "Физ Остаток",
+    "Остатки на складе ВВТ Вектор",
     "Свободный остаток",
     "Стоимость остатков без НДС",
     "за ед. без НДС",
     "Стоимость физ остатков ФБС по закупочной стоимости",
     "Стоимость физ остатков ФБС по цене для клиента",
-    "Остаток на всех складах ФБО",
+    "Остатки на ВБ (все склады)",
     "Стоимость остатков на складах ФБО",
-    "В пути к клиенту",
+    "Остатки на ВБ (в пути до клиента)",
     "Стоимость В пути К клиенту",
-    "В пути от клиента",
+    "Остатки на ВБ (в пути от клиента)",
     "Стоимость В пути ОТ клиента",
 ]
 STOCK_COST_COLUMNS = STOCK_COST_BASE_COLUMNS + [
@@ -97,17 +100,48 @@ def _number(value: object, *, sheet: str, cell: str, article: str = "") -> Decim
         ) from error
 
 
+def fetch_card_client_prices(wilds: set[str]) -> dict[str, float]:
+    """Возвращает среднюю цену клиента из карточек WB для каждого wild.
+
+    Бизнес-правило: скидка `card_data.discount` задана в процентах, поэтому
+    цена карточки равна `price × (1 − discount / 100)`. В среднее включаются
+    только положительные цены с процентом скидки от 0 до 99. Несколько
+    `nm_id` одного wild усредняются после скидки; отсутствие подходящих
+    карточек оставляет wild без цены для резервного расчёта товара в пути.
+    Запрос ограничен переданными wild и не читает лишние карточки.
+    """
+
+    if not wilds:
+        return {}
+    prices = Database.read_sql_to_dataframe(
+        text(query_card_client_prices),
+        params={"wilds": sorted(wilds)},
+    )
+    result = {
+        str(row.local_vendor_code).strip(): float(row.client_price)
+        for row in prices.itertuples(index=False)
+    }
+    logger.info(
+        "Получены цены клиента из card_data для витрины остатков | "
+        "requested_wilds=%s | priced_wilds=%s",
+        len(wilds),
+        len(result),
+    )
+    return result
+
+
 def build_stock_cost_view(
     main_ranges: Sequence[Sequence[Sequence[object]]],
     price_rows: Sequence[Sequence[object]],
     sopost_rows: Sequence[Sequence[object]],
     fbo_rows: Sequence[Sequence[object]],
+    client_price_by_wild: dict[str, float],
 ) -> pd.DataFrame:
     """Воспроизводит расчёт WMS остатки!P:AE и дополняет стоимостью по цене клиента.
 
     Порядок товаров и первое совпадение по основным полям берутся из
-    `MAIN (tested)`; клиентская цена усредняется только по числовым значениям
-    колонки M. Текст в M пропускается, а при отсутствии числовых цен берётся 0.
+    `MAIN (tested)`; клиентская цена берётся из уже усреднённых цен `card_data`
+    после процентной скидки, а при отсутствии подходящих карточек равна нулю.
     Нечисловая закупочная цена в H первой строки товара также заменяется на
     ноль без подстановки цены из дубля; количество и другие поля сохраняются.
     Цена без НДС ищется сначала по последнему совпадению в `Лист111` E5:F,
@@ -119,12 +153,9 @@ def build_stock_cost_view(
     соответствующее количество, умноженное на среднюю цену для клиента.
     """
 
-    if len(main_ranges) != 5:
-        raise ValueError("Для расчёта стоимости остатков нужны пять диапазонов MAIN.")
-    articles, names_and_prices, customer_prices, fbs_stocks = (
-        main_ranges[0], main_ranges[1], main_ranges[2], main_ranges[3]
-    )
-    free_stocks = main_ranges[4]
+    if len(main_ranges) != 4:
+        raise ValueError("Для расчёта стоимости остатков нужны четыре диапазона MAIN.")
+    articles, names_and_prices, fbs_stocks, free_stocks = main_ranges
 
     no_vat_primary: dict[str, tuple[object, int]] = {}
     no_vat_receipts: dict[str, tuple[object, int]] = {}
@@ -152,35 +183,6 @@ def build_stock_cost_view(
                 _number(_cell([row], 0, 4), sheet="Остатки ФБО", cell=f"E{index}", article=code),
             )
 
-    customer_totals: dict[str, Decimal] = {}
-    customer_counts: dict[str, int] = {}
-    invalid_customer_price_count = 0
-    invalid_customer_price_cells: list[str] = []
-    for index, article_row in enumerate(articles):
-        code = str(_cell([article_row], 0)).strip()
-        raw_price = _cell(customer_prices, index)
-        if code and raw_price not in ("", None):
-            cell = f"M{index + 2}"
-            try:
-                price = _number(
-                    raw_price, sheet="MAIN (tested)", cell=cell, article=code
-                )
-            except ValueError:
-                invalid_customer_price_count += 1
-                if len(invalid_customer_price_cells) < 10:
-                    invalid_customer_price_cells.append(cell)
-                continue
-            customer_totals[code] = customer_totals.get(code, Decimal(0)) + price
-            customer_counts[code] = customer_counts.get(code, 0) + 1
-    if invalid_customer_price_count:
-        logger.warning(
-            "При расчёте цены для клиента пропущены нечисловые ячейки "
-            "MAIN (tested), колонка M: всего=%s, первые_ячейки=%s. "
-            "Расчёт витрины продолжается.",
-            invalid_customer_price_count,
-            ", ".join(invalid_customer_price_cells),
-        )
-
     output: list[list[object]] = []
     seen: set[str] = set()
     invalid_purchase_price_count = 0
@@ -201,7 +203,7 @@ def build_stock_cost_view(
             invalid_purchase_price_count += 1
             if len(invalid_purchase_price_cells) < 10:
                 invalid_purchase_price_cells.append(purchase_cell)
-        customer_price = customer_totals.get(code, Decimal(0)) / customer_counts.get(code, 1)
+        customer_price = Decimal(str(client_price_by_wild.get(code, 0)))
         physical = _number(
             _cell(fbs_stocks, index),
             sheet="MAIN (tested)", cell=f"AX{index + 2}", article=code,
@@ -292,7 +294,8 @@ def calculate_stock_cost_view() -> pd.DataFrame | None:
     """Рассчитывает стоимость остатков UNIT без записи в финансовую таблицу.
 
     Читает исходные диапазоны `MAIN (tested)`, `Лист111`, `Сопост` и
-    «Остатки ФБО» с retry. Снимок ФБО должен быть обновлён сегодня по времени
+    «Остатки ФБО» с retry, а цену клиента по wild берёт из `card_data`.
+    Снимок ФБО должен быть обновлён сегодня по времени
     Москвы, иначе финансовая задача пропускает публикацию до следующего
     запуска, не смешивая свежие FBS со старыми ФБО. Возвращает данные для
     объединения с товаром в пути до ВВТ или None при устаревшем снимке.
@@ -336,13 +339,25 @@ def calculate_stock_cost_view() -> pd.DataFrame | None:
     main_ranges = source.execute_with_retry(
         "чтение колонок MAIN для стоимости остатков",
         source.sheet_title.batch_get,
-        ["C2:C", "G2:H", "M2:M", "AX2:AX", "AY2:AY"],
+        ["C2:C", "G2:H", "AX2:AX", "AY2:AY"],
         value_render_option="UNFORMATTED_VALUE",
     )
+    wilds = {
+        str(_cell([row], 0)).strip()
+        for row in main_ranges[0]
+        if str(_cell([row], 0)).strip()
+    }
+    client_price_by_wild = fetch_card_client_prices(wilds)
     price_rows = _read_source_range(source, "Лист111", "E5:H")
     sopost_rows = _read_source_range(source, "Сопост", "E2:F")
     fbo_rows = _read_source_range(source, "Остатки ФБО", "A2:E")
-    dataframe = build_stock_cost_view(main_ranges, price_rows, sopost_rows, fbo_rows)
+    dataframe = build_stock_cost_view(
+        main_ranges,
+        price_rows,
+        sopost_rows,
+        fbo_rows,
+        client_price_by_wild,
+    )
     if dataframe.empty:
         raise ValueError("Витрина стоимости остатков пуста: целевой лист не изменён.")
     return dataframe
@@ -392,6 +407,7 @@ def publish_stock_cost_view(dataframe: pd.DataFrame) -> None:
 
     При переходе допускает прежние 16 и 20 бизнес-колонок, новые показатели
     товара в пути записывает правее остальных и перед служебным `updated_at`.
+    Четыре количественных поля используют названия статей финмодели.
     Если расчёт не получился, пустой лист не публикуется. Разрешена только
     точная известная шапка, чтобы не стереть чужие данные или формулы.
     """

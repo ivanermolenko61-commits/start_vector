@@ -17,6 +17,7 @@ from src_oop.jobs.fin_reports_analyze.stock_cost_view import (
     InTransitCosts,
     add_in_transit_costs,
     calculate_stock_cost_view,
+    fetch_card_client_prices,
     publish_stock_cost_view,
 )
 from src_oop.storage.google_sheets.google_sheets import fin_rep_analyze
@@ -245,7 +246,6 @@ def _get_wms_client_prices_by_wild(
 
 def _get_order_goods_totals(
     unit_spreadsheet: gspread.Spreadsheet,
-    client_price_by_wild: dict[str, float | None],
     statuses: set[str],
     scenario_name: str,
     snapshot_date: date,
@@ -256,13 +256,14 @@ def _get_order_goods_totals(
     статусами. Цена поставщика считается по «Сумма заказа, RMB»,
     умноженной на «Курс юаня», кроме ZILOL FAYZ INVEST, где сумма уже указана
     в рублях. Себестоимость равна количеству по `wild`, умноженному на среднюю
-    `purchase_price` из PostgreSQL `cost_price` на дату снимка WB; отсутствие
-    такой цены даёт нулевой вклад и предупреждение в логе.
-    Закупочная цена из «Сопост» или плана используется только для резервной
-    оценки цены клиента. Она выбирается построчно, чтобы сохранить разные
-    плановые цены одного `wild`. Цена клиента берётся из уже рассчитанной
-    витрины «Стоимость остатков», чтобы не читать вчерашнюю публикацию. Если
-    она отсутствует или не положительна,
+    `purchase_price` из PostgreSQL `cost_price` на дату снимка WB. Если цена
+    отсутствует или не положительна, берётся «Стоимость в закупке (руб.)»
+    из «Сопост»; без обеих цен вклад равен нулю с предупреждением.
+    Для резервной оценки цены клиента берётся закупочная цена из «Сопост»;
+    если её нет, используется построчная плановая цена, чтобы сохранить
+    разные цены одного `wild`. Цена клиента берётся из `card_data` как
+    средняя по карточкам одного wild после процентной скидки. Если она
+    отсутствует или не положительна,
     применяется закупочная цена × 2. Строки без цены для такой оценки
     исключаются только из суммы по цене клиента.
     """
@@ -348,6 +349,8 @@ def _get_order_goods_totals(
             f"«{scenario_name}» со статусами: {', '.join(sorted(statuses))}."
         )
 
+    client_price_by_wild = fetch_card_client_prices(set(order_lines_by_wild))
+
     purchase_prices = Database.read_sql_to_dataframe(
         text(query_in_transit_purchase_prices),
         params={
@@ -361,26 +364,6 @@ def _get_order_goods_totals(
         )
         for row in purchase_prices.itertuples(index=False)
     }
-    purchase_cost_total = 0.0
-    missing_purchase_price_wilds: set[str] = set()
-    for wild, order_lines in order_lines_by_wild.items():
-        purchase_price = purchase_price_by_wild.get(wild) or 0.0
-        if not purchase_price and any(quantity for quantity, _, _ in order_lines):
-            missing_purchase_price_wilds.add(wild)
-        wild_purchase_cost = sum(
-            quantity * purchase_price for quantity, _, _ in order_lines
-        )
-        costs_by_wild[wild].purchase_cost += wild_purchase_cost
-        purchase_cost_total += wild_purchase_cost
-    if missing_purchase_price_wilds:
-        logger.warning(
-            "Для части товара в пути нет себестоимости в cost_price на дату "
-            "снимка WB; эти wild учтены с нулевой себестоимостью, расчёт "
-            "продолжается | wild_count=%s | wild=%s",
-            len(missing_purchase_price_wilds),
-            ", ".join(sorted(missing_purchase_price_wilds)),
-        )
-
     match_rows = _read_table_rows_by_headers(
         unit_spreadsheet.worksheet("Сопост"),
         ("wild", "Стоимость в закупке (руб.)"),
@@ -419,6 +402,40 @@ def _get_order_goods_totals(
         source_name="Сопост",
         required_wilds=set(order_lines_by_wild),
     )
+    purchase_cost_total = 0.0
+    sopost_fallback_wilds: set[str] = set()
+    missing_purchase_price_wilds: set[str] = set()
+    for wild, order_lines in order_lines_by_wild.items():
+        purchase_price = purchase_price_by_wild.get(wild)
+        if purchase_price is None or purchase_price <= 0:
+            purchase_price = purchase_cost_by_wild.get(wild)
+            if purchase_price is not None and purchase_price > 0:
+                sopost_fallback_wilds.add(wild)
+        if purchase_price is None or purchase_price <= 0:
+            purchase_price = 0.0
+            if any(quantity for quantity, _, _ in order_lines):
+                missing_purchase_price_wilds.add(wild)
+        wild_purchase_cost = sum(
+            quantity * purchase_price for quantity, _, _ in order_lines
+        )
+        costs_by_wild[wild].purchase_cost += wild_purchase_cost
+        purchase_cost_total += wild_purchase_cost
+    if sopost_fallback_wilds:
+        logger.info(
+            "Для товара в пути без положительной цены в cost_price "
+            "использована закупочная стоимость из «Сопост»; расчёт "
+            "продолжается | wild_count=%s | wild=%s",
+            len(sopost_fallback_wilds),
+            ", ".join(sorted(sopost_fallback_wilds)),
+        )
+    if missing_purchase_price_wilds:
+        logger.warning(
+            "Для части товара в пути нет положительной себестоимости ни в "
+            "cost_price, ни в «Сопост»; эти wild учтены с нулевой "
+            "себестоимостью, расчёт продолжается | wild_count=%s | wild=%s",
+            len(missing_purchase_price_wilds),
+            ", ".join(sorted(missing_purchase_price_wilds)),
+        )
     client_price_total = 0.0
     excluded_wilds: list[str] = []
     excluded_order_lines: list[str] = []
@@ -464,7 +481,7 @@ def _get_order_goods_totals(
     if not included_wild_count:
         raise ValueError(
             f"Не удалось рассчитать цену клиента для сценария «{scenario_name}»: "
-            "нет положительной цены в «Стоимость остатков» и закупочной "
+            "нет положительной цены в card_data и закупочной "
             "цены в «Сопост» "
             "или плане; публикация стоимости остатков прервана."
         )
@@ -826,10 +843,12 @@ def update_wb_fin_model_report() -> None:
     Бизнес-сценарий: по актуальным листам UNIT формирует поартикульную
     витрину FBS и ФБО, затем читает заказы «в пути» до ВВТ. Цена поставщика
     пересчитывается в рубли, кроме ZILOL FAYZ INVEST; себестоимость берётся
-    из `cost_price` на дату последнего снимка WB, а клиентская цена — из
-    свежего расчёта или резервных закупочных цен. Все величины записываются
-    в лист «Стоимость остатков» одним обновлением. Лист «Фин отчет управл»
-    задача больше не изменяет: его суммы пользователь подтягивает формулами.
+    из `cost_price` на дату последнего снимка WB, а при отсутствии цены —
+    из «Сопост». Клиентская цена берётся из `card_data` после процентной
+    скидки или резервных закупочных цен.
+    Все величины записываются в лист «Стоимость остатков» одним обновлением.
+    Лист «Фин отчет управл» задача не изменяет: его суммы пользователь
+    подтягивает формулами.
     """
 
     stock_view = calculate_stock_cost_view()
@@ -849,15 +868,8 @@ def update_wb_fin_model_report() -> None:
         spreadsheet_id=unit_spreadsheet_id,
         required_access="читателя",
     )
-    client_price_by_wild = {
-        str(wild).strip(): _parse_finite_number(price)
-        for wild, price in stock_view[["Товар", "Цена для клиента"]].itertuples(
-            index=False, name=None
-        )
-    }
     costs_by_wild = _get_order_goods_totals(
         unit_connection.table,
-        client_price_by_wild,
         statuses={"в пути"},
         scenario_name="товара в пути до склада ВВТ",
         snapshot_date=snapshot_date,

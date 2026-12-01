@@ -162,6 +162,20 @@ WHERE cp."date" = :snapshot_date
 GROUP BY cp.local_vendor_code;
 """
 
+# Цена клиента по wild: средняя положительная цена карточек после скидки WB.
+query_card_client_prices = """
+SELECT
+    a.local_vendor_code,
+    AVG(c.price * (1 - c.discount / 100.0)) AS client_price
+FROM card_data AS c
+JOIN article AS a ON a.nm_id = c.article_id
+WHERE a.local_vendor_code = ANY(:wilds)
+  AND c.price > 0
+  AND c.discount >= 0
+  AND c.discount < 100
+GROUP BY a.local_vendor_code;
+"""
+
 query_outcomes_detalize = """
             SELECT *
             FROM (
