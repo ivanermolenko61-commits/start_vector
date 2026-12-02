@@ -373,7 +373,7 @@ TASKS: Dict[str, Dict[str, Any]] = {
     },
     "transfer_external_fin_model": {
         "func": smart_run(transfer_external_fin_model),
-        "desc": "«Модель фин отчетов» → «Внешняя модель фин отчетов»: перенос рассчитанных значений и форматирования листов «Фин отчет управл» и «Финансовая модель»",
+        "desc": "«Модель фин отчетов» → «Внешняя модель фин отчетов»: перенос двух листов с форматированием; выбранные статьи — значения, остальные расчёты — формулы",
     },
     "run_system_penalties_analysis": {
         "func": smart_run(run_system_penalties_analysis),
