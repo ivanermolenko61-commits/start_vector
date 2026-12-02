@@ -61,6 +61,9 @@ from src_oop.jobs.fin_reports_analyze.run import (
     update_wb_fin_model_report,
     update_weekly_profit_report,
 )
+from src_oop.jobs.fin_reports_analyze.transfer_external_model import (
+    transfer_external_fin_model,
+)
 from src_oop.jobs.fin_reports_analyze.system_penalties_analytics import (
     run_system_penalties_analysis,
 )
@@ -97,6 +100,7 @@ from src_oop.jobs.returns_to_customers.run import returns_to_customers
 from src_oop.jobs.sales_analyze.run import update_sales_warehouse_analytics
 from src_oop.jobs.seller_balance.run import seller_balance_run
 from src_oop.jobs.sales_plan.run import (
+    freeze_sales_plan_v2_december_2026,
     freeze_sales_plan_v2_november_2026,
     sales_plan_run,
     sync_sales_plan_accounting_category_reference_to_db,
@@ -238,6 +242,10 @@ TASKS: Dict[str, Dict[str, Any]] = {
         "desc": "Проверка свежести и полноты критичных ежедневных выгрузок",
     },
     # План продаж
+    "freeze_sales_plan_v2_december_2026": {
+        "func": smart_run(freeze_sales_plan_v2_december_2026),
+        "desc": "Разово зафиксировать остатки на 01.12.2026 и план заказов v2.0 по wild в PostgreSQL",
+    },
     "freeze_sales_plan_v2_november_2026": {
         "func": smart_run(freeze_sales_plan_v2_november_2026),
         "desc": "Разово зафиксировать остатки на 01.11.2026 и план заказов v2.0 по wild в PostgreSQL",
@@ -362,6 +370,10 @@ TASKS: Dict[str, Dict[str, Any]] = {
     "update_wb_fin_model_report": {
         "func": smart_run(update_wb_fin_model_report),
         "desc": "UNIT: количества FBS/ФБО и закупочные цены; PostgreSQL `card_data` (цена после скидки) и `cost_price`; заказы в пути до ВВТ → «Модель фин отчетов», лист «Стоимость остатков»: стоимость всех остатков и товара в пути по артикулам, без записи в «Фин отчет управл»",
+    },
+    "transfer_external_fin_model": {
+        "func": smart_run(transfer_external_fin_model),
+        "desc": "«Модель фин отчетов» → «Внешняя модель фин отчетов»: перенос рассчитанных значений и форматирования листов «Фин отчет управл» и «Финансовая модель»",
     },
     "run_system_penalties_analysis": {
         "func": smart_run(run_system_penalties_analysis),
