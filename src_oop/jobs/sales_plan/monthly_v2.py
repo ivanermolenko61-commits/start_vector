@@ -1,10 +1,10 @@
-"""Фиксация разового среза свободных остатков для сравнения ноябрьского плана."""
+"""Фиксация месячных срезов свободных остатков для плана продаж v2.0."""
 
 from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
@@ -13,6 +13,8 @@ from sqlalchemy import text
 from src_oop.core.database import Database
 from src_oop.core.my_gspread import GoogleTabs
 from src_oop.jobs.sales_plan.config import (
+    SALES_PLAN_V2_DECEMBER_MONTH,
+    SALES_PLAN_V2_DECEMBER_SOURCE,
     SALES_PLAN_V2_SNAPSHOT_MONTH,
     SALES_PLAN_V2_SNAPSHOT_TABLE,
     SALES_PLAN_V2_SOURCE,
@@ -40,24 +42,32 @@ def _parse_quantity(value: object, wild: str) -> Decimal | None:
     return max(quantity, Decimal(0))
 
 
-def _read_stock_snapshot() -> dict[str, Decimal | None]:
-    """Читает фиксированный снимок 01.11; сверяет ключи и сохраняет пропуски как NULL.
+def _read_stock_snapshot(
+    month_start: date,
+    source: dict[str, str],
+    filename: str,
+) -> dict[str, Decimal | None]:
+    """Читает фиксированный снимок месяца; сверяет источник и сохраняет пропуски как NULL.
 
-    Локальный JSON нужен для однократной загрузки: сервисный аккаунт проекта
-    не имеет доступа к архивной копии UNIT, доступной подключённому Drive.
+    Локальный JSON хранит разовый срез архивной копии UNIT, доступной
+    подключённому Drive. При отсутствии файла чтение идёт через Google Sheets.
     """
 
-    path = Path(__file__).with_name("november_2026_stock_snapshot.json")
+    path = Path(__file__).with_name(filename)
     if path.exists():
         payload = json.loads(path.read_text(encoding="utf-8"))
-        if payload.get("source_spreadsheet_id") != SALES_PLAN_V2_SOURCE["spreadsheet_id"] or payload.get("snapshot_date") != SALES_PLAN_V2_SNAPSHOT_MONTH.isoformat():
+        if (
+            payload.get("source_spreadsheet_id") != source["spreadsheet_id"]
+            or payload.get("source_sheet") != source["sheet_title"]
+            or payload.get("snapshot_date") != month_start.isoformat()
+        ):
             raise ValueError("Локальный снимок остатков не соответствует источнику и месяцу")
         return {wild: _parse_quantity(stock, wild) for wild, stock in payload["stock_by_wild"].items()}
 
     connector = GoogleTabs(
-        table_title=SALES_PLAN_V2_SOURCE["title"],
-        sheet_title=SALES_PLAN_V2_SOURCE["sheet_title"],
-        spreadsheet_id=SALES_PLAN_V2_SOURCE["spreadsheet_id"],
+        table_title=source["title"],
+        sheet_title=source["sheet_title"],
+        spreadsheet_id=source["spreadsheet_id"],
     )
     sheet = connector.sheet_title
     headers = sheet.row_values(1)
@@ -87,8 +97,12 @@ def _read_stock_snapshot() -> dict[str, Decimal | None]:
     return stock_by_wild
 
 
-def freeze_november_v2_snapshot() -> int:
-    """Один раз фиксирует ноябрьский остаток, план в штуках, цену и план v2.0 по wild.
+def freeze_monthly_v2_snapshot(
+    month_start: date,
+    source: dict[str, str],
+    filename: str,
+) -> int:
+    """Один раз фиксирует остаток, план в штуках, цену и план v2.0 за месяц.
 
     Повторный запуск не меняет уже сохранённый срез. Если свободный остаток
     меньше 50 единиц, план v2.0 обнуляется. Противоречивые остатки для одного
@@ -112,13 +126,13 @@ def freeze_november_v2_snapshot() -> int:
         """))
         existing = connection.execute(
             text(f"SELECT COUNT(*) FROM {SALES_PLAN_V2_SNAPSHOT_TABLE} WHERE month_start = :month"),
-            {"month": SALES_PLAN_V2_SNAPSHOT_MONTH},
+            {"month": month_start},
         ).scalar_one()
         if existing:
-            logger.info("Ноябрьский срез плана v2.0 уже сохранён | rows=%s", existing)
+            logger.info("Месячный срез плана v2.0 уже сохранён | month=%s | rows=%s", month_start, existing)
             return existing
 
-    stock_by_wild = _read_stock_snapshot()
+    stock_by_wild = _read_stock_snapshot(month_start, source, filename)
     with engine.connect() as connection:
         plan_rows = connection.execute(text("""
             SELECT wild, ROUND(quarter_4_units_2026) AS quantity_plan, plan_price
@@ -140,9 +154,14 @@ def freeze_november_v2_snapshot() -> int:
             else min(stock, quantity) if stock is not None and quantity is not None
             else None
         )
-        amount = (quantity_v2 * price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if quantity_v2 is not None and price is not None else None
+        amount = (
+            Decimal(0) if stock is not None and stock < 50
+            else (quantity_v2 * price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if quantity_v2 is not None and price is not None
+            else None
+        )
         records.append({
-            "month_start": SALES_PLAN_V2_SNAPSHOT_MONTH,
+            "month_start": month_start,
             "wild": wild,
             "available_quantity": stock,
             "quantity_plan": quantity,
@@ -155,7 +174,7 @@ def freeze_november_v2_snapshot() -> int:
     with engine.begin() as connection:
         existing = connection.execute(
             text(f"SELECT COUNT(*) FROM {SALES_PLAN_V2_SNAPSHOT_TABLE} WHERE month_start = :month"),
-            {"month": SALES_PLAN_V2_SNAPSHOT_MONTH},
+            {"month": month_start},
         ).scalar_one()
         if existing:
             return existing
@@ -168,5 +187,25 @@ def freeze_november_v2_snapshot() -> int:
                 :quantity_plan_v2, :plan_orders_rub_v2, :created_at
             ) ON CONFLICT (month_start, wild) DO NOTHING
         """), records)
-    logger.info("Ноябрьский срез плана v2.0 сохранён | rows=%s", len(records))
+    logger.info("Месячный срез плана v2.0 сохранён | month=%s | rows=%s", month_start, len(records))
     return len(records)
+
+
+def freeze_november_v2_snapshot() -> int:
+    """Сохраняет ноябрьский срез 01.11.2026 без изменения уже записанного месяца."""
+
+    return freeze_monthly_v2_snapshot(
+        SALES_PLAN_V2_SNAPSHOT_MONTH,
+        SALES_PLAN_V2_SOURCE,
+        "november_2026_stock_snapshot.json",
+    )
+
+
+def freeze_december_v2_snapshot() -> int:
+    """Сохраняет декабрьский срез 01.12.2026 из архивной копии UNIT для плана v2.0."""
+
+    return freeze_monthly_v2_snapshot(
+        SALES_PLAN_V2_DECEMBER_MONTH,
+        SALES_PLAN_V2_DECEMBER_SOURCE,
+        "december_2026_stock_snapshot.json",
+    )

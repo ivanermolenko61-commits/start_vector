@@ -41,6 +41,12 @@ SALES_PLAN_V2_SOURCE = {
     "sheet_title": "MAIN (tested)",
     "spreadsheet_id": "1-glNFgCgcuYRfZ1B0t_VCjdSQOgzU4-LVgNOX2KfcF8",
 }
+SALES_PLAN_V2_DECEMBER_MONTH = date(2026, 12, 1)
+SALES_PLAN_V2_DECEMBER_SOURCE = {
+    "title": "Копия: UNIT 2.0 (tested) – 1 декабря, 08:33",
+    "sheet_title": "MAIN (tested)",
+    "spreadsheet_id": "1Ld_ZIw7rfX3kzpp0XrajrVr7NHo58SWsZcd51bNi5I4",
+}
 SALES_PLAN_V2_SOURCE_WILD_HEADER = "wild"
 SALES_PLAN_V2_SOURCE_STOCK_HEADER = "Свободный остаток\n(сервис)1"
 SALES_PLAN_REPORT_HEADERS: tuple[str, ...] = (

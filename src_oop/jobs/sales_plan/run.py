@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import logging
 
-from src_oop.jobs.sales_plan.monthly_v2 import freeze_november_v2_snapshot
+from src_oop.jobs.sales_plan.monthly_v2 import (
+    freeze_december_v2_snapshot,
+    freeze_november_v2_snapshot,
+)
 from src_oop.jobs.sales_plan.repository import (
     SalesPlanAccountingCategoryRepository,
     SalesPlanManagerReferenceRepository,
@@ -11,6 +14,17 @@ from src_oop.jobs.sales_plan.repository import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def freeze_sales_plan_v2_december_2026() -> None:
+    """Разово фиксирует остаток на 01.12.2026 и декабрьский план v2.0 в БД.
+
+    Повторный запуск оставляет сохранённый срез неизменным, чтобы месячный
+    план не менялся вслед за текущими остатками или плановой ценой.
+    """
+
+    count = freeze_december_v2_snapshot()
+    logger.info("Фиксация декабрьского плана v2.0 завершена | rows=%s", count)
 
 
 def freeze_sales_plan_v2_november_2026() -> None:
