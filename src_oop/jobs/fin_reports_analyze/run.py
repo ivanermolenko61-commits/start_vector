@@ -20,6 +20,9 @@ from src_oop.jobs.fin_reports_analyze.stock_cost_view import (
     fetch_card_client_prices,
     publish_stock_cost_view,
 )
+from src_oop.jobs.fin_reports_analyze.transfer_external_model import (
+    transfer_external_fin_model,
+)
 from src_oop.storage.google_sheets.google_sheets import fin_rep_analyze
 
 from src_oop.jobs.fin_reports_analyze.queries import (
@@ -854,7 +857,7 @@ def update_stock_analyze():
 
 
 def update_wb_fin_model_report() -> None:
-    """Рассчитывает стоимость всех остатков и товара в пути для финмодели.
+    """Обновляет стоимость остатков и публикует внешнюю финансовую модель.
 
     Бизнес-сценарий: по актуальным листам UNIT формирует поартикульную
     витрину FBS и ФБО, затем читает заказы «в пути» до ВВТ. Цена поставщика
@@ -864,8 +867,10 @@ def update_wb_fin_model_report() -> None:
     скидки, при её отсутствии — из MAIN (tested), затем из резервных
     закупочных цен.
     Все величины записываются в лист «Стоимость остатков» одним обновлением.
-    Лист «Фин отчет управл» задача не изменяет: его суммы пользователь
-    подтягивает формулами.
+    Лист «Фин отчет управл» задача напрямую не изменяет: его суммы
+    подтягиваются формулами. После успешной записи рассчитанные значения
+    этого листа и «Финансовой модели» переносятся во внешнюю таблицу.
+    При ошибке расчёта или записи перенос не запускается.
     """
 
     stock_view = calculate_stock_cost_view()
@@ -908,6 +913,7 @@ def update_wb_fin_model_report() -> None:
         len(stock_view.index),
         len(costs_by_wild),
     )
+    transfer_external_fin_model()
 
 # python -m src_oop.jobs.fin_reports_analyze.run
 # if __name__ == "__main__":
