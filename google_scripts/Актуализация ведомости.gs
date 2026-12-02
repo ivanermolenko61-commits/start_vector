@@ -518,9 +518,10 @@ function findNovemberRosterRow_(existingRows, employee) {
 
 
 /**
- * Перестраивает только активные ведомости открытого периода и обновляет ноябрьский
- * список по техническому листу. Закрытые периоды с active:false не пересчитываются.
- * Перед изменениями проверяет, можно ли определить юрлица сотрудников.
+ * Проверяет настройки активных зарплатных листов, обновляет список ноября из
+ * технического учета, а затем строит ведомости по уже актуальному составу.
+ * Такой порядок добавляет новых сотрудников в зарплату за один запуск; листы
+ * закрытых периодов с active:false не перестраиваются.
  */
 function actualizePayrollSheets() {
   const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
@@ -556,6 +557,7 @@ function actualizePayrollSheets() {
       return;
     }
 
+    const payrollTasks = [];
     for (const payrollConfig of CONFIG.PAYROLL_SHEETS) {
       if (!payrollConfig.active) {
         continue;
@@ -593,12 +595,12 @@ function actualizePayrollSheets() {
         salaryDirectorySheet,
         legalEntity
       );
-      actualizePayrollSheet_(
+      payrollTasks.push({
         payrollSheet,
         sourceSheet,
         legalEntity,
-        supplementalAssignments
-      );
+        supplementalAssignments,
+      });
     }
 
     writeNovemberRoster_(
@@ -606,6 +608,17 @@ function actualizePayrollSheets() {
       novemberUpdate.employees,
       novemberUpdate.existingRows
     );
+    SpreadsheetApp.flush();
+
+    for (const task of payrollTasks) {
+      actualizePayrollSheet_(
+        task.payrollSheet,
+        task.sourceSheet,
+        task.legalEntity,
+        task.supplementalAssignments
+      );
+    }
+
     SpreadsheetApp.flush();
     SpreadsheetApp.getUi().alert(
       'Актуализация завершена',
@@ -1494,9 +1507,11 @@ function applyBaseSalaryFormulaRules_(sheet, employeeRows) {
 
 
 /**
- * Рассчитывает аванс и остаток зарплаты водителей по их персональным условиям:
- * дневной эквивалент берёт фактические часы из табеля без вычета обеда, норму,
- * дневной предел и денежный режим — из отдельного справочника водителей.
+ * Рассчитывает аванс водителей по графику 5/2 и остаток зарплаты по их
+ * персональным условиям. Аванс определяется по числу рабочих дней первой
+ * половины месяца из шапки ведомости, а не по сменам водителя. Итоговая
+ * зарплата для режима с диапазоном часов по-прежнему сверяется с фактическими
+ * часами за месяц; это сохраняет индивидуальные пороги и доплату за переработку.
  */
 function applyDriverPaymentFormulaRules_(sheet, sourceSheet, employeeRows) {
   const columnByHeader = getColumnMap_(sheet);
@@ -1517,9 +1532,8 @@ function applyDriverPaymentFormulaRules_(sheet, sourceSheet, employeeRows) {
     const match = String(header).match(/^Факт день (\d{2})\./i);
     return match ? [{ day: Number(match[1]), column: index + 1 }] : [];
   });
-  const firstHalfColumns = factColumns.filter((item) => item.day <= 15);
   const allFactColumns = factColumns;
-  if (!firstHalfColumns.length || !allFactColumns.length) {
+  if (!allFactColumns.length) {
     throw new Error(`На листе «${sourceSheet.getName()}» не найдены столбцы фактических часов водителей.`);
   }
 
@@ -1541,44 +1555,65 @@ function applyDriverPaymentFormulaRules_(sheet, sourceSheet, employeeRows) {
     `('${sourceName}'!$B:$B=$E${row})*` +
     `('${sourceName}'!$C:$C=$D${row})*` +
     `('${sourceName}'!$D:$D=$C${row});0)`;
-  const factHours = (row, items) =>
-    `SUM(${items.map(({ column }) =>
-      `IFERROR(INDEX('${sourceName}'!$${columnToLetter_(column)}:$${columnToLetter_(column)};${sourceMatch(row)});0)`
-    ).join(';')})`;
+  const sourceHours = (column) =>
+    `N(IFERROR(INDEX('${sourceName}'!$${columnToLetter_(column)}:` +
+    `$${columnToLetter_(column)};строка_табеля);0))`;
+  const monthlyWorkdaysColumn = sheet
+    .getRange(1, 1, 1, sheet.getLastColumn())
+    .getDisplayValues()[0]
+    .findIndex((header) =>
+      normalizeHeader_(header) === normalizeHeader_('раб дней')
+    ) + 1;
+
+  if (!monthlyWorkdaysColumn) {
+    throw new Error(`На листе «${sheet.getName()}» не найден показатель «раб дней».`);
+  }
+
+  const firstHalfWorkdaysColumn = sheet
+    .getRange(1, 1, 1, sheet.getLastColumn())
+    .getDisplayValues()[0]
+    .findIndex((header) =>
+      normalizeHeader_(header) === normalizeHeader_('раб дней 1 половина')
+    ) + 1;
+
+  if (!firstHalfWorkdaysColumn) {
+    throw new Error(
+      `На листе «${sheet.getName()}» не найден показатель «раб дней 1 половина». ` +
+      'Укажите число рабочих дней по производственному календарю в первой половине месяца.'
+    );
+  }
 
   for (const row of driverRows) {
     const match = directoryMatch(row);
-    const mode = `INDEX(${directory}!$G$3:$G;${match})`;
-    const salary = `INDEX(${directory}!$H$3:$H;${match})`;
-    const shiftNorm = `INDEX(${directory}!$I$3:$I;${match})`;
-    const dailyCap = `INDEX(${directory}!$J$3:$J;${match})`;
-    const lowerLimit = `INDEX(${directory}!$K$3:$K;${match})`;
-    const upperLimit = `INDEX(${directory}!$L$3:$L;${match})`;
-    const monthHours = factHours(row, allFactColumns);
+    const rosterRow = sourceMatch(row);
     const salaryCell = cellRef_(columnByHeader, 'ОКЛАД', row);
     const advanceCell = cellRef_(columnByHeader, 'Аванс', row);
-    const monthlyWorkdaysColumn = sheet
-      .getRange(1, 1, 1, sheet.getLastColumn())
-      .getDisplayValues()[0]
-      .findIndex((header) => normalizeHeader_(header) === normalizeHeader_('раб дней')) + 1;
-    if (!monthlyWorkdaysColumn) {
-      throw new Error(`На листе «${sheet.getName()}» не найден показатель «раб дней».`);
-    }
     const monthlyWorkdaysCell = `${columnToLetter_(monthlyWorkdaysColumn + 1)}$1`;
-    const firstHalfShiftUnits = firstHalfColumns.map(({ column }) => {
-      const letter = columnToLetter_(column);
-      const hours = `IFERROR(INDEX('${sourceName}'!$${letter}:$${letter};${sourceMatch(row)});0)`;
-      return `IFERROR(IF(${dailyCap}="";${hours}/${shiftNorm};MIN(${hours}/${shiftNorm};${dailyCap}));0)`;
-    }).join(';');
+    const firstHalfWorkdaysCell =
+      `${columnToLetter_(firstHalfWorkdaysColumn + 1)}$1`;
+    const monthHours = allFactColumns
+      .map(({ column }) => sourceHours(column))
+      .join(';');
 
     const salaryFormula =
-      `=IFERROR(IF(INDEX(${directory}!$H$3:$H;${match})="";"";${salary});"")`;
+      `=IFERROR(LET(строка_условия;${match};` +
+      `оклад;INDEX(${directory}!$H$3:$H;строка_условия);` +
+      `IF(оклад="";"";оклад));"")`;
     const advanceFormula =
-      `=IFERROR(IF(OR(${salaryCell}="";${monthlyWorkdaysCell}="";${shiftNorm}=0);"";` +
-      `${salaryCell}/${monthlyWorkdaysCell}*SUM(${firstHalfShiftUnits}));"")`;
+      `=IFERROR(LET(оклад;${salaryCell};` +
+      `рабочие_дни_месяца;${monthlyWorkdaysCell};` +
+      `рабочие_дни_первой_половины;${firstHalfWorkdaysCell};` +
+      `IF(OR(оклад="";рабочие_дни_месяца="";` +
+      `рабочие_дни_месяца=0;рабочие_дни_первой_половины="");"";` +
+      `оклад/рабочие_дни_месяца*рабочие_дни_первой_половины));"")`;
     const salaryRemainderFormula =
-      `=IFERROR(LET(режим;${mode};оклад;${salaryCell};` +
-      `часы_месяца;${monthHours};нижняя_граница;${lowerLimit};верхняя_граница;${upperLimit};` +
+      `=IFERROR(LET(строка_условия;${match};` +
+      `режим;INDEX(${directory}!$G$3:$G;строка_условия);` +
+      `оклад;${salaryCell};` +
+      `нижняя_граница;N(INDEX(${directory}!$K$3:$K;строка_условия));` +
+      `верхняя_граница;N(INDEX(${directory}!$L$3:$L;строка_условия));` +
+      `строка_табеля;${rosterRow};` +
+      `часы_месяца;SUM(${monthHours});` +
       `IF(оклад="";"";IF(режим="Оклад с диапазоном часов";` +
       `IF(часы_месяца<нижняя_граница;оклад*часы_месяца/нижняя_граница;` +
       `IF(часы_месяца<=верхняя_граница;оклад;` +
@@ -1773,14 +1808,22 @@ function getColumnMap_(sheet) {
 
 
 /**
- * Записывает формулу в поле по его заголовку и останавливает актуализацию при
- * отсутствии обязательного поля, чтобы денежный расчёт не попал в соседнюю колонку.
+ * Записывает формулу в поле по его заголовку, проверяя наличие поля и лимит
+ * Google Sheets в 50 000 символов, чтобы расчёт не попал в неверную колонку и
+ * слишком длинная формула не прервала актуализацию без понятного сообщения.
  */
 function setFormulaByHeader_(sheet, columnByHeader, header, row, formula) {
   const column = columnByHeader.get(normalizeHeader_(header));
 
   if (!column) {
     throw new Error(`Не найден обязательный заголовок «${header}».`);
+  }
+
+  if (formula.length > 50000) {
+    throw new Error(
+      `Формула поля «${header}» в строке ${row} превышает лимит Google Sheets: ` +
+      `${formula.length} символов при максимуме 50 000. Формула не записана.`
+    );
   }
 
   sheet.getRange(row, column).setFormula(formula);
