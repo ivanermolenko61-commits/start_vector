@@ -32,30 +32,52 @@ class DesignerOutputService:
         self.config = config
         self.repository = repository or DesignerOutputRepository(config)
 
-    async def run(self, days: int = 10) -> int:
-        """Пересчитывает заданное число последних дней и публикует выработку.
+    async def run(
+        self,
+        days: int = 10,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> int:
+        """Пересчитывает выбранный диапазон дат и публикует выработку.
 
         Бизнес-сценарий: список дизайнеров читается из корневой папки,
-        обеспечивается папка на завтра, затем содержимое дневных папок за
-        сегодня и заданное количество предыдущих дней классифицируется и
-        обновляется в Google Sheets по московскому времени.
+        при обычном запуске обеспечивается папка на завтра, затем содержимое
+        дневных папок классифицируется и обновляется в Google Sheets по
+        московскому времени. Явный диапазон предназначен для восстановления
+        пропущенных исторических дней без пересчета посторонних дат.
         """
 
-        if days < 1:
+        if (start_date is None) != (end_date is None):
+            raise ValueError("Для диапазона пересчета нужно задать обе граничные даты")
+        if start_date is not None and end_date is not None:
+            if end_date < start_date:
+                raise ValueError("Конечная дата диапазона не может быть раньше начальной")
+            work_dates = [
+                start_date + timedelta(days=offset)
+                for offset in range((end_date - start_date).days + 1)
+            ]
+        elif days >= 1:
+            today = datetime.now(MOSCOW_TIMEZONE).date()
+            work_dates = [today - timedelta(days=days_ago) for days_ago in range(days)]
+        else:
             raise ValueError("Период пересчета должен содержать хотя бы один день")
-        today = datetime.now(MOSCOW_TIMEZONE).date()
-        tomorrow = today + timedelta(days=1)
+
         async with YandexDiskClient(self.config) as client:
             root = await client.get_resource(self.config.root_path)
             designers = self._extract_designers(root)
-            await asyncio.gather(
-                *(client.create_folder(self._folder_path(designer, tomorrow)) for designer in designers)
-            )
+            if start_date is None:
+                tomorrow = datetime.now(MOSCOW_TIMEZONE).date() + timedelta(days=1)
+                await asyncio.gather(
+                    *(
+                        client.create_folder(self._folder_path(designer, tomorrow))
+                        for designer in designers
+                    )
+                )
             rows = await asyncio.gather(
                 *(
-                    self._get_designer_row(client, designer, today - timedelta(days=days_ago))
+                    self._get_designer_row(client, designer, work_date)
                     for designer in designers
-                    for days_ago in range(days)
+                    for work_date in work_dates
                 )
             )
 
@@ -63,10 +85,10 @@ class DesignerOutputService:
         written_rows = self.repository.save(prepared_rows)
         logger.info(
             "Пересчет выработки дизайнеров завершён | days=%s | designers=%s | written_rows=%s | date=%s",
-            days,
+            len(work_dates),
             len(designers),
             written_rows,
-            today.strftime("%d.%m.%Y"),
+            f"{work_dates[0]:%d.%m.%Y}—{work_dates[-1]:%d.%m.%Y}",
         )
         return written_rows
 
