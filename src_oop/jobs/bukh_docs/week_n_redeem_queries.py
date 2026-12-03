@@ -114,6 +114,8 @@ fin_payout AS (
         SUM(COALESCE(f.payment_schedule, 0)) AS payment_schedule_adjustment,
         SUM(CASE WHEN f.doc_type_name = 'Продажа' THEN COALESCE(f.cashback_amount, 0)
                  WHEN f.doc_type_name = 'Возврат' THEN -COALESCE(f.cashback_amount, 0)
+                 WHEN f.supplier_oper_name = 'Сумма баллов, удержанных в рамках акции "Баллы за отзывы"'
+                     THEN COALESCE(f.cashback_amount, 0)
                  ELSE 0 END) AS loyalty_points_withheld,
         SUM(CASE WHEN f.doc_type_name = 'Продажа' THEN COALESCE(f.cashback_commission_change, 0)
                  WHEN f.doc_type_name = 'Возврат' THEN -COALESCE(f.cashback_commission_change, 0)

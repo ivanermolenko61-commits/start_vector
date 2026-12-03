@@ -298,6 +298,8 @@ WITH financials AS (
         SUM(CASE
             WHEN f.doc_type_name = 'Продажа' THEN COALESCE(f.cashback_amount, 0)
             WHEN f.doc_type_name = 'Возврат' THEN -COALESCE(f.cashback_amount, 0)
+            WHEN f.supplier_oper_name = 'Сумма баллов, удержанных в рамках акции "Баллы за отзывы"'
+                THEN COALESCE(f.cashback_amount, 0)
             ELSE 0
         END) AS loyalty_points_withheld,
         SUM(CASE
@@ -343,6 +345,8 @@ WITH financials AS (
                     THEN COALESCE(f.cashback_amount, 0)
                 WHEN f.doc_type_name = 'Возврат'
                     THEN -COALESCE(f.cashback_amount, 0)
+                WHEN f.supplier_oper_name = 'Сумма баллов, удержанных в рамках акции "Баллы за отзывы"'
+                    THEN COALESCE(f.cashback_amount, 0)
                 ELSE 0
             END)
             - SUM(CASE
