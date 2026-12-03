@@ -762,6 +762,12 @@ class AddNewItemsRepository:
                 value_input_option=value_input_option,
             ),
         )
+        logger.info(
+            "Вставка подтверждена Google Sheets | таблица=%s | вкладка=%s | строк=%s",
+            worksheet.spreadsheet.title,
+            worksheet.title,
+            len(rows_to_append),
+        )
 
     def _worksheet_update_cells(
         self,

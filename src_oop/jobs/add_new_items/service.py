@@ -94,6 +94,17 @@ class AddNewItemsService:
         added_to_autopilot = self._append_autopilot_rows(autopilot_cards)
         added_to_competitors = self._append_competitors_rows(competitors_cards)
         added_to_products, successful_product_wilds = self._append_products(products_cards)
+        logger.info(
+            "Сводка переноса add_new_items: main_existing=%s autopilot_existing=%s "
+            "products_existing=%s products_candidates=%s products_inserted=%s "
+            "products_unprocessed=%s",
+            len(unique_sku_cards) - len(unit_main_cards),
+            len(unique_sku_cards) - len(autopilot_cards),
+            len(unique_wild_cards) - len(products_cards),
+            len(products_cards),
+            added_to_products,
+            max(len(products_cards) - added_to_products, 0),
+        )
 
         existing_unit_main_sku_set = existing_unit_main_skus | {card.sku for card in unit_main_cards}
         existing_autopilot_sku_set = existing_autopilot_skus | {card.sku for card in autopilot_cards}

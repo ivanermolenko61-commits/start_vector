@@ -48,6 +48,14 @@ _ADD_NEW_ITEMS_DUPLICATES_PATTERN = re.compile(
     r"extra_rows=(?P<autopilot_extra>\d+) "
     r"examples=(?P<autopilot_examples>.*)"
 )
+_TRANSFER_SUMMARY_PATTERN = re.compile(
+    r"Сводка переноса add_new_items: main_existing=(?P<main>\d+) "
+    r"autopilot_existing=(?P<autopilot>\d+) "
+    r"products_existing=(?P<products>\d+) "
+    r"products_candidates=(?P<candidates>\d+) "
+    r"products_inserted=(?P<inserted>\d+) "
+    r"products_unprocessed=(?P<unprocessed>\d+)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +73,17 @@ class ParsedAddNewItemsStats:
     added_to_autopilot: int
     added_to_competitors: int
     added_to_products: int
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedTransferSummary:
+    """Поясняет сотруднику, какие SKU уже были и почему products остался пустым."""
+
+    main_existing: int
+    autopilot_existing: int
+    products_existing: int
+    products_candidates: int
+    products_unprocessed: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +326,7 @@ class AddNewItemsTelegramService:
             )
 
         parsed_stats = self._extract_add_new_items_stats(combined_output)
+        transfer_summary = self._extract_transfer_summary(combined_output)
         duplicate_stats = self._extract_duplicate_stats(combined_output)
         if exit_code == 0:
             return TaskRunResult(
@@ -317,7 +337,7 @@ class AddNewItemsTelegramService:
                 exit_code=exit_code,
                 duration_seconds=duration_seconds,
                 summary="Статус: завершено",
-                details_text=self._build_success_details(parsed_stats, duplicate_stats),
+                details_text=self._build_success_details(parsed_stats, duplicate_stats, transfer_summary),
                 log_excerpt="",
             )
 
@@ -484,6 +504,20 @@ class AddNewItemsTelegramService:
         )
 
     @staticmethod
+    def _extract_transfer_summary(raw_output: str) -> ParsedTransferSummary | None:
+        """Читает дополнительную сводку job для пояснения уже существующих товаров."""
+        match = _TRANSFER_SUMMARY_PATTERN.search(raw_output)
+        if match is None:
+            return None
+        return ParsedTransferSummary(
+            main_existing=int(match.group("main")),
+            autopilot_existing=int(match.group("autopilot")),
+            products_existing=int(match.group("products")),
+            products_candidates=int(match.group("candidates")),
+            products_unprocessed=int(match.group("unprocessed")),
+        )
+
+    @staticmethod
     def _extract_duplicate_stats(raw_output: str) -> ParsedDuplicateStats | None:
         """Извлекает из лога результат финальной проверки дублей SKU.
 
@@ -508,6 +542,7 @@ class AddNewItemsTelegramService:
     def _build_success_details(
         parsed_stats: ParsedAddNewItemsStats | None,
         duplicate_stats: ParsedDuplicateStats | None,
+        transfer_summary: ParsedTransferSummary | None = None,
     ) -> str:
         """Собирает пояснение для успешного завершения add_new_items.
 
@@ -525,7 +560,7 @@ class AddNewItemsTelegramService:
                 [
                     "",
                     f"Обработано строк: {parsed_stats.loaded_cards}",
-                    "Добавлено:",
+                    "Новых записей за этот запуск (без уже существовавших SKU):",
                     f"MAIN (tested): {parsed_stats.added_to_unit_main}",
                     f"Автопилот: {parsed_stats.added_to_autopilot}",
                     f"Конкуренты: {parsed_stats.added_to_competitors}",
@@ -534,6 +569,20 @@ class AddNewItemsTelegramService:
             )
             if parsed_stats.added_to_sopost:
                 lines.append(f"Сопост: {parsed_stats.added_to_sopost}")
+        if transfer_summary is not None:
+            lines.extend([
+                "",
+                "Уже были до запуска:",
+                f"MAIN (tested): {transfer_summary.main_existing} SKU",
+                f"Автопилот: {transfer_summary.autopilot_existing} SKU",
+                f"products: {transfer_summary.products_existing} wild",
+            ])
+            if transfer_summary.products_unprocessed:
+                lines.append(
+                    "products: не записано кандидатов: "
+                    f"{transfer_summary.products_unprocessed}. "
+                    "Причины проверьте в логе job (формат wild, карточка WB или запись в БД)."
+                )
         duplicate_lines = AddNewItemsTelegramService._build_duplicate_lines(duplicate_stats)
         if duplicate_lines:
             lines.extend(["", *duplicate_lines])
@@ -559,7 +608,7 @@ class AddNewItemsTelegramService:
                 [
                     "",
                     f"Обработано строк: {parsed_stats.loaded_cards}",
-                    "Что успело добавиться:",
+                    "Новых записей до ошибки (без уже существовавших SKU):",
                     f"MAIN (tested): {parsed_stats.added_to_unit_main}",
                     f"Автопилот: {parsed_stats.added_to_autopilot}",
                     f"Конкуренты: {parsed_stats.added_to_competitors}",
