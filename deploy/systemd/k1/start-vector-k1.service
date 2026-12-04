@@ -1,0 +1,11 @@
+[Unit]
+Description=Ручное обновление виртуальных остатков через K1
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/start_vector
+EnvironmentFile=%h/.config/start-vector/k1.env
+ExecStart=/usr/bin/flock -n -E 0 %t/start-vector-k1.lock %h/start_vector/.venv/bin/python -m src_oop.jobs.calculation_of_purchases_russia.k1_refresh
+TimeoutStartSec=6min
+UMask=0077
+NoNewPrivileges=yes

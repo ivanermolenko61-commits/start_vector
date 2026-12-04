@@ -1,0 +1,11 @@
+[Unit]
+Description=Проверка защищённой галочки K1
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=15s
+AccuracySec=1s
+Unit=start-vector-k1.service
+
+[Install]
+WantedBy=timers.target
