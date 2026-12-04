@@ -829,6 +829,9 @@ class Calculation_of_purchases_russia:
             values,
             value_input_option="USER_ENTERED",
         )
+        from src_oop.jobs.calculation_of_purchases_russia.k1_refresh import record_hourly_success
+
+        record_hourly_success(worksheet)
         logger.info(
             "Штрафы и виртуальный склад обновлены в Google Sheets, начиная с ячейки %s",
             start_cell,

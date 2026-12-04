@@ -1,0 +1,5 @@
+[Service]
+EnvironmentFile=-%h/.config/start-vector/k1.env
+ExecStart=
+ExecStart=/usr/bin/flock -w 420 %t/start-vector-k1.lock %h/start_vector/.venv/bin/python %h/start_vector/main.py %i
+UMask=0077
