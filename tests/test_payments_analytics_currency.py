@@ -62,3 +62,56 @@ def test_incomplete_bulletin():
     """Прерывает расчёт при неполном ответе ЦБ до подключения к листу выгрузки."""
     with patch.object(ved, "urlopen", return_value=BytesIO(b"<ValCurs/>")), pytest.raises(ValueError):
         ved.load_cbr_rates()
+
+
+def test_ved_without_retired_logistics_columns():
+    """Выгрузка сохраняет суммы и даты календаря после удаления полей ВЭД."""
+    retired_columns = {
+        "СУММА ОБЕСПЕЧЕНИЯ, РУБ",
+        "ОКОНЧАТЕЛЬНАЯ КОРРЕКТИРОВКА ТАМОЖЕННОЙ СТОИМОСТИ, РУБ.",
+        "СУММА ВОЗВРАТА, РУБ.",
+        "ДАТА ОТВЕТА НА ЗАПРОС КТС",
+        "ДАТА ПОЛУЧЕНИЯ ОТВЕТА ОТ ТАМОЖНИ",
+        "ДАТА ОПЛАТЫ Междун дост",
+        "ДАТА ОПЛАТЫ план Рос дост",
+        "ДАТА ОПЛАТЫ за таможенное оформление",
+        "ДАТА ОПЛАТЫ Хранение",
+        "ДАТА ОПЛАТЫ план Простой",
+        "РАСХОДЫ ЗА ОТВЕТ ПО КТС, РУБ.",
+        "Номер счета КТС",
+        "ДАТА ОПЛАТЫ план Услуги",
+        "дата план для платежного календаря услуги",
+        "Заявка в 1С Услуги",
+        "Статус оплаты ТО Услуги",
+        "РАСХОДЫ ЗА СВЕРХНОРМАТИВНОЕ ИСПОЛЬЗОВАНИЕ КОНТЕЙНЕРА,РУБ.",
+        "НОМЕР ИНВОЙСА ЗА СВЕРХНОРМАТИВНОЕ ИСПОЛЬЗОВАНИЕ КОНТЕЙНЕРА",
+    }
+    source_columns = set(ved.LOGISTICS_VED_REQUIRED_COLUMNS) | set(ved.VED_DIGIT_COLS)
+    for config in ved.VED_PAYMENT_CONFIGS:
+        source_columns.update(config["columns"].values())
+    assert source_columns.isdisjoint(retired_columns)
+    headers = sorted(source_columns)
+    source_values = dict.fromkeys(headers, "")
+    source_values.update({
+        "РАСХОДЫ ЗА МЕЖДУНАРОДНУЮ ТРАНСПОРТИРОВКУ, USD": "125",
+        "РАСХОДЫ ПО ДОСТАВКЕ ДО СКЛАДА, РУБ.": "1 000,00",
+        "РАСХОДЫ ЗА ТАМОЖЕННОЕ ОФОРМЛЕНИЕ, РУБ.": "150",
+        "РАСХОДЫ ХРАНЕНИЕ ГРУЗА, РУБ.": "250",
+        "РАСХОДЫ на ПРОСТОЙ, USD": "350",
+        "дата план для платежного календаря рос дост": "15.04.2026",
+        "Статус оплаты доставки до склада": "оплачено",
+    })
+
+    service = ved.VedBalanceAnalyticsService()
+    source_rows = [[], [], [], headers, [source_values[name] for name in headers]]
+    with patch.object(ved, "GoogleTabs") as connector:
+        connector.return_value.sheet_title.get_all_values.return_value = source_rows
+        result = service.run().set_index("Номер этапа платежа")
+        connector.return_value.table.worksheet.assert_not_called()
+
+    assert result.index.tolist() == [4, 5, 6, 7, 8]
+    assert result["Сумма_оплаты"].tolist() == [125, 1000, 150, 250, 350]
+    assert result["Дата_план"].isna().all()
+    assert result.at[5, "Дата_платеж_календарь"] == "15.04.2026"
+    assert result.at[5, "Оплачено"] == 1000
+    assert result.at[5, "Не_оплачено"] == 0
