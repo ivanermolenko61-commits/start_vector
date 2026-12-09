@@ -77,6 +77,8 @@ def test_ved_without_retired_logistics_columns():
         "дата план для платежного календаря услуги",
         "Заявка в 1С Услуги",
         "Статус оплаты ТО Услуги",
+        "РАСХОДЫ ЗА СВЕРХНОРМАТИВНОЕ ИСПОЛЬЗОВАНИЕ КОНТЕЙНЕРА,РУБ.",
+        "НОМЕР ИНВОЙСА ЗА СВЕРХНОРМАТИВНОЕ ИСПОЛЬЗОВАНИЕ КОНТЕЙНЕРА",
     }
     source_columns = set(ved.LOGISTICS_VED_REQUIRED_COLUMNS)
     for config in ved.VED_PAYMENT_CONFIGS:
