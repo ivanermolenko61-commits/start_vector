@@ -16,8 +16,6 @@ from src_oop.jobs.calculation_of_purchases_china.config import (
     ORDERS_WHITE_UPDATED_AT_COLUMN,
     VED_DIGIT_COLS,
     VED_PAYMENT_CONFIGS,
-    VED_RUSSIAN_DELIVERY_DATES_SHEET,
-    VED_RUSSIAN_DELIVERY_PLAN_COLUMN,
     delivery_calculation_china,
     logistics_ved,
 )
@@ -203,27 +201,6 @@ class VedBalanceAnalyticsService:
                 f"{missing_columns}. Доступные колонки после нормализации: {available_columns}"
             )
 
-    def load_russian_delivery_plan_dates(self) -> dict[str, str]:
-        sheet = self.source_connect.table.worksheet(VED_RUSSIAN_DELIVERY_DATES_SHEET)
-        rows = sheet.get_all_values()
-        if not rows or rows[0] != ["ORDER_LINE_ID", "Дата_план"]:
-            raise ValueError(
-                f"На листе {VED_RUSSIAN_DELIVERY_DATES_SHEET} нужны заголовки ORDER_LINE_ID и Дата_план"
-            )
-
-        dates: dict[str, str] = {}
-        for row_number, row in enumerate(rows[1:], start=2):
-            if len(row) < 2 or not row[1].strip():
-                continue
-            order_id, plan_date = (cell.strip() for cell in row[:2])
-            if not order_id or order_id in dates:
-                raise ValueError(
-                    f"На листе {VED_RUSSIAN_DELIVERY_DATES_SHEET} в строке "
-                    f"{row_number} пустой или повторный ORDER_LINE_ID"
-                )
-            dates[order_id] = plan_date
-        return dates
-
     def load_source_data(self) -> pd.DataFrame:
         """
         Загружает исходный лист ВЭД и приводит его к рабочему виду.
@@ -242,9 +219,6 @@ class VedBalanceAnalyticsService:
             [self.normalize_column_name(header) for header in values[3]]
         )
         df = pd.DataFrame(values[4:], columns=headers)
-        self.validate_required_columns(df, ["ORDER_LINE_ID"])
-        plan_dates = self.load_russian_delivery_plan_dates()
-        df[VED_RUSSIAN_DELIVERY_PLAN_COLUMN] = df["ORDER_LINE_ID"].str.strip().map(plan_dates)
 
         # Числовые поля из Google Sheets приходят строками, поэтому приводим их
         # к рабочему виду заранее.
