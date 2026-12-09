@@ -2,18 +2,24 @@
 
 import logging
 import os
+import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
+import gspread
 import pandas as pd
+from google.auth.exceptions import TransportError
+from gspread.exceptions import APIError
+from requests.exceptions import ConnectionError, Timeout
+
+from src_oop.core.google_sheets_credentials import DEFAULT_GOOGLE_SHEETS_CREDENTIALS
 
 LOG = logging.getLogger(__name__)
-HERE = Path(__file__).resolve().parents[3]
 DEST_TAB = "Расчет закупки"
 UNIT_TAB = "MAIN (tested)"
 STOCK_HEADER = "Кол-во товара по виртуальным остаткам"
 PENALTY_HEADER = "Штраф (по основанию брак, невыполненный заказ и подмена)"
 PROTECTION = "Локальное обновление K"
+SUCCESS_NOTE_PREFIX = "Последний успешный запуск: "
 K1 = {
     "sheetId": 0,
     "startRowIndex": 0,
@@ -24,7 +30,7 @@ K1 = {
 
 
 def enabled():
-    """Отключает обе новые точки входа до явного включения на сервере."""
+    """Разрешает серверному обработчику принимать ручные запросы K1."""
     return os.environ.get("START_VECTOR_K1_ENABLED") == "1"
 
 
@@ -108,27 +114,49 @@ def button_state(sheet):
     return value["boolValue"], cell.get("note", "")
 
 
-def record_success(sheet, kind):
-    """Сохраняет время после успеха, не меняя галочку и не затирая более новую отметку."""
+def _write_success_note(sheet, now, note):
+    """Записывает примечание в защищённую K1 и подтверждает его, сохраняя более новую отметку."""
     _, current = button_state(sheet)
-    now = datetime.now(timezone(timedelta(hours=3))).replace(microsecond=0)
-    prefix = "Последний успешный запуск: "
-    if current.startswith(prefix):
+    if current == note:
+        return
+    if current.startswith(SUCCESS_NOTE_PREFIX):
         try:
-            old = datetime.strptime(current[len(prefix) :].split(" МСК")[0], "%d.%m.%Y %H:%M:%S")
+            old = datetime.strptime(
+                current[len(SUCCESS_NOTE_PREFIX) :].split(" МСК")[0], "%d.%m.%Y %H:%M:%S"
+            )
         except ValueError:
             old = None
         if old is not None and old > now.replace(tzinfo=None):
             return
-    note = f"{prefix}{now:%d.%m.%Y %H:%M:%S} МСК ({kind})"
     sheet.spreadsheet.batch_update({"requests": [cell_request(0, [{"note": note}], "note")]})
     if button_state(sheet)[1] != note:
         raise ValueError("Отметка успеха K1 не подтвердилась при чтении")
 
 
+def record_success(sheet, kind):
+    """Ставит время подтверждённой выгрузки и повторяет только примечание при временной ошибке API.
+
+    При повторе остаётся исходное время запуска и заново проверяется защита K1.
+    """
+    now = datetime.now(timezone(timedelta(hours=3))).replace(microsecond=0)
+    note = f"{SUCCESS_NOTE_PREFIX}{now:%d.%m.%Y %H:%M:%S} МСК ({kind})"
+    for attempt in range(1, 4):
+        try:
+            _write_success_note(sheet, now, note)
+            return
+        except (APIError, ConnectionError, Timeout, TransportError) as exc:
+            # Квотные и серверные сбои временные. Ошибки доступа не повторяем.
+            if attempt == 3 or (
+                isinstance(exc, APIError)
+                and exc.response.status_code not in (429, 500, 502, 503, 504)
+            ):
+                raise
+            time.sleep(attempt)
+
+
 def record_hourly_success(sheet):
-    """Добавляет отметку после успешной записи часовой выгрузки, не меняя её результат."""
-    if not enabled():
+    """Отмечает успешную часовую запись в настроенной K1 независимо от ручного обработчика."""
+    if not os.environ.get("START_VECTOR_K1_DEST_ID"):
         return
     try:
         record_success(sheet, "почасовой")
@@ -234,18 +262,16 @@ def poll(sheet, load_unit):
 
 
 def main():
-    """Выполняет одну серверную проверку K1 существующим сервисным аккаунтом."""
+    """Снимает защищённый запрос K1, сверяет UNIT и отмечает успех штатным аккаунтом выгрузки."""
     if not enabled():
         return 0
-    import gspread
 
     try:
         dest, src = (os.environ[f"START_VECTOR_K1_{key}_ID"] for key in ("DEST", "UNIT"))
         if not dest or not src or dest == src:
             raise ValueError("Настройте разные идентификаторы источника и назначения")
-        creds = os.environ.get("START_VECTOR_K1_CREDENTIALS") or str(HERE / "creds" / "creds.json")
         gc = gspread.service_account(
-            filename=creds,
+            filename=DEFAULT_GOOGLE_SHEETS_CREDENTIALS,
             scopes=["https://www.googleapis.com/auth/spreadsheets"],
         )
         expected_account = os.environ.get("START_VECTOR_K1_ACCOUNT")

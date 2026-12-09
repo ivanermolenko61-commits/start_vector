@@ -16,6 +16,8 @@ from dotenv import load_dotenv
 from google.auth import exceptions as google_auth_exceptions
 from gspread.utils import rowcol_to_a1
 
+from src_oop.core.google_sheets_credentials import DEFAULT_GOOGLE_SHEETS_CREDENTIALS
+
 load_dotenv()
 
 logger = logging.getLogger(__name__)
@@ -100,7 +102,7 @@ class GoogleTabs:
         self.creds_file = (
             Path(creds_file)
             if creds_file is not None
-            else Path(__file__).resolve().parents[2] / "creds/creds.json"
+            else DEFAULT_GOOGLE_SHEETS_CREDENTIALS
         )
         self.table_title = table_title
         self.spreadsheet_id = spreadsheet_id

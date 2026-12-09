@@ -5,8 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import gspread
 import pytest
+from requests.exceptions import Timeout
 
+from src_oop.core.my_gspread import GoogleTabs
 from src_oop.jobs.calculation_of_purchases_russia import k1_refresh as k1
 
 
@@ -118,11 +121,15 @@ def test_failed_manual_refresh_does_not_change_success_stamp(monkeypatch, fixtur
     target, source = fixture_sheets
     monkeypatch.setattr(k1, "button_state", lambda *a: (True, "прошлый"))
     monkeypatch.setattr(k1, "refresh", Mock(side_effect=RuntimeError))
-    mark = Mock()
-    monkeypatch.setattr(k1, "record_success", mark)
     with pytest.raises(RuntimeError):
         k1.poll(target, lambda: source)
-    mark.assert_not_called()
+    target.spreadsheet.batch_update.assert_called_once_with(
+        {
+            "requests": [
+                k1.cell_request(0, [{"userEnteredValue": {"boolValue": False}}], "userEnteredValue")
+            ]
+        }
+    )
 
 
 @pytest.mark.parametrize("overrides", [{"warningOnly": True}, {"editors": {"groups": ["all"]}}])
@@ -146,24 +153,83 @@ def test_checkbox_rejects_weakened_protection(monkeypatch, fixture_sheets, overr
     target.spreadsheet.batch_update.assert_not_called()
 
 
-def test_disabled_and_hourly_hook(monkeypatch, fixture_sheets):
-    """Без включения ничего не публикуется, ошибка примечания не ломает часовую выгрузку."""
+def test_hourly_hook_is_independent_of_manual_and_preserves_success(
+    monkeypatch, fixture_sheets, caplog
+):
+    """Часовая отметка доступна при выключенной ручной кнопке, а её ошибка видна в журнале."""
     target, _ = fixture_sheets
     mark = Mock(side_effect=RuntimeError)
     monkeypatch.setattr(k1, "record_success", mark)
     monkeypatch.delenv("START_VECTOR_K1_ENABLED", raising=False)
     assert k1.main() == 0
     k1.record_hourly_success(target)
-    mark.assert_not_called()
-    monkeypatch.setenv("START_VECTOR_K1_ENABLED", "1")
-    k1.record_hourly_success(target)
     mark.assert_called_once_with(target, "почасовой")
+    assert "Остатки выгружены, отметка K1 не подтверждена" in caplog.text
+    mark.reset_mock()
+    monkeypatch.delenv("START_VECTOR_K1_DEST_ID")
+    k1.record_hourly_success(target)
+    mark.assert_not_called()
+
+
+@pytest.mark.parametrize("account_matches", [True, False])
+def test_manual_uses_hourly_credentials(monkeypatch, fixture_sheets, account_matches):
+    """Оба режима выбирают штатный ключ, а ручной вход сверяет аккаунт до открытия таблиц."""
+    target, source = fixture_sheets
+    gc = Mock()
+    gc.http_client.auth.service_account_email = "bot@example.test"
+    gc.open.return_value.worksheet.return_value = target
+    dest_book = Mock()
+    dest_book.get_worksheet_by_id.return_value = target
+    unit_book = Mock()
+    unit_book.worksheet.return_value = source
+    gc.open_by_key.side_effect = {"dest-example": dest_book, "unit-example": unit_book}.__getitem__
+    authenticate = Mock(return_value=gc)
+    monkeypatch.setattr(gspread, "service_account", authenticate)
+    hourly = GoogleTabs("Закупки", k1.DEST_TAB)
+    authenticate.assert_called_once_with(filename=hourly.creds_file)
+    assert hourly.creds_file == Path(k1.__file__).resolve().parents[3] / "creds" / "creds.json"
+    authenticate.reset_mock()
+    monkeypatch.setenv("START_VECTOR_K1_ENABLED", "1")
+    monkeypatch.setenv("START_VECTOR_K1_UNIT_ID", "unit-example")
+    monkeypatch.setenv("START_VECTOR_K1_CREDENTIALS", "obsolete-key.json")
+    monkeypatch.setenv(
+        "START_VECTOR_K1_ACCOUNT", "bot@example.test" if account_matches else "other@example.test"
+    )
+    refresh = Mock(return_value=0)
+    monkeypatch.setattr(k1, "refresh", refresh)
+    monkeypatch.setattr(k1, "button_state", Mock(return_value=(True, "")))
+    mark = Mock()
+    monkeypatch.setattr(k1, "record_success", mark)
+    assert k1.main() == (0 if account_matches else 1)
+    authenticate.assert_called_once_with(
+        filename=hourly.creds_file, scopes=["https://www.googleapis.com/auth/spreadsheets"]
+    )
+    if account_matches:
+        dest_book.get_worksheet_by_id.assert_called_once_with(0)
+        unit_book.worksheet.assert_called_once_with(k1.UNIT_TAB)
+        refresh.assert_called_once_with(target, source)
+        mark.assert_called_once_with(target, "вручную")
+    else:
+        gc.open_by_key.assert_not_called()
+        mark.assert_not_called()
+
+
+def test_google_tabs_keeps_explicit_credentials_for_other_jobs(monkeypatch, fixture_sheets):
+    """Общий клиент сохраняет отдельный путь к ключу для задач с явным выбором аккаунта."""
+    target, _ = fixture_sheets
+    authenticate = Mock()
+    authenticate.return_value.open.return_value.worksheet.return_value = target
+    monkeypatch.setattr(gspread, "service_account", authenticate)
+    GoogleTabs("Другая выгрузка", "Отчёт", creds_file="other-job-key.json")
+    authenticate.assert_called_once_with(filename=Path("other-job-key.json"))
 
 
 def test_hourly_calls_note_only_after_original_write():
     """Почасовой сценарий сохраняет исходный блок записи J:K до вызова отметки."""
     module = ast.parse(
-        (Path(k1.__file__).parent / "calculation_of_purchases_russia.py").read_text()
+        (Path(k1.__file__).parent / "calculation_of_purchases_russia.py").read_text(
+            encoding="utf-8"
+        )
     )
     cls = next(node for node in module.body if isinstance(node, ast.ClassDef))
     fn = next(
@@ -196,9 +262,11 @@ def test_hourly_calls_note_only_after_original_write():
     fake_note.assert_called_once_with(sheet)
 
 
-def test_complete_button_flow_with_no_value_changes(monkeypatch, fixture_sheets):
-    """Проверяет полный сценарий: сброс галочки, сверка K, отметка только в note."""
+@pytest.mark.parametrize("changed", [0, 1])
+def test_complete_button_flow_then_hourly_note(monkeypatch, fixture_sheets, changed):
+    """Проверяет K3+, сброс галочки и последовательные отметки обоих способов выгрузки."""
     target, source = fixture_sheets
+    monkeypatch.delenv("START_VECTOR_K1_ENABLED", raising=False)
     fake_cell = {
         "dataValidation": {"condition": {"type": "BOOLEAN"}, "strict": True},
         "userEnteredValue": {"boolValue": True},
@@ -209,8 +277,8 @@ def test_complete_button_flow_with_no_value_changes(monkeypatch, fixture_sheets)
         "editors": {"users": ["owner@example.test", "bot@example.test"]},
         "requestingUserCanEdit": True,
     }
-    unchanged = [
-        {"userEnteredValue": {"numberValue": 7}},
+    stock_cells = [
+        {"userEnteredValue": {"numberValue": 7 - changed}},
         {},
         {"userEnteredValue": {"numberValue": 7}},
         {},
@@ -220,7 +288,7 @@ def test_complete_button_flow_with_no_value_changes(monkeypatch, fixture_sheets)
         """Возвращает только запрошенный диапазон, как ответ Google."""
         start = 1 if params["ranges"].endswith("K1:K1") else 3
         assert params["fields"].count("(") == params["fields"].count(")")
-        cells = [fake_cell] if start == 1 else unchanged
+        cells = [fake_cell] if start == 1 else stock_cells
         return {
             "sheets": [
                 {
@@ -238,19 +306,102 @@ def test_complete_button_flow_with_no_value_changes(monkeypatch, fixture_sheets)
         }
 
     def write_metadata(body):
-        """Применяет только поля, заявленные в маске записи K1."""
+        """Применяет только заявленные поля из разрешённых диапазонов K1 и K3."""
         (request,) = body["requests"]
         data = request["updateCells"]
-        assert data["range"] == k1.K1
         cell = data["rows"][0]["values"][0]
         assert list(cell) == [data["fields"]]
-        fake_cell.update(cell)
+        if data["range"] == k1.K1:
+            fake_cell.update(cell)
+        else:
+            assert data["range"] == {**k1.K1, "startRowIndex": 2, "endRowIndex": 3}
+            assert data["fields"] == "userEnteredValue"
+            stock_cells[0].update(cell)
 
     target.spreadsheet.fetch_sheet_metadata.side_effect = read_metadata
     target.spreadsheet.batch_update.side_effect = write_metadata
-    assert k1.poll(target, lambda: source) == 0
+    assert k1.poll(target, lambda: source) == changed
+    assert stock_cells[0]["userEnteredValue"] == {"numberValue": 7}
     assert fake_cell["userEnteredValue"] == {"boolValue": False}
     assert fake_cell["note"].startswith("Последний успешный запуск: ")
     assert fake_cell["note"].endswith("МСК (вручную)")
-    assert target.spreadsheet.batch_update.call_count == 2
+    assert target.spreadsheet.batch_update.call_count == 2 + changed
     assert k1.poll(target, lambda: pytest.fail("Повтор без галочки")) is None
+    k1.record_hourly_success(target)
+    assert fake_cell["userEnteredValue"] == {"boolValue": False}
+    assert fake_cell["note"].endswith("МСК (почасовой)")
+    assert target.spreadsheet.batch_update.call_count == 3 + changed
+
+
+def test_note_read_timeout_confirms_existing_write_without_rewriting(monkeypatch, fixture_sheets):
+    """Тайм-аут после записи повторяет проверку с той же отметкой и сохраняет значение K1."""
+    target, _ = fixture_sheets
+    note = ""
+    read_count = 0
+
+    def button_state(sheet):
+        """Имитирует один потерянный ответ при чтении только что записанной отметки."""
+        nonlocal read_count
+        read_count += 1
+        if read_count == 2:
+            raise Timeout
+        return False, note
+
+    def batch_update(body):
+        """Имитирует уже завершившуюся запись примечания до ошибки чтения."""
+        nonlocal note
+        (request,) = body["requests"]
+        note = request["updateCells"]["rows"][0]["values"][0]["note"]
+
+    monkeypatch.setattr(k1, "button_state", button_state)
+    delay = Mock()
+    monkeypatch.setattr(k1.time, "sleep", delay)
+    target.spreadsheet.batch_update.side_effect = batch_update
+    k1.record_success(target, "почасовой")
+    delay.assert_called_once_with(1)
+    assert read_count == 3
+    target.spreadsheet.batch_update.assert_called_once()
+    assert note.endswith("МСК (почасовой)")
+
+
+@pytest.mark.parametrize("status", [429, 403])
+def test_manual_retries_note_only_on_transient_api_error(monkeypatch, fixture_sheets, status):
+    """Квотный сбой повторяет только примечание, а запрет доступа оставляет прежнюю отметку."""
+    target, source = fixture_sheets
+    note = "прошлый запуск"
+    response = Mock(status_code=status)
+    response.json.return_value = {"error": {"code": status, "message": "Тестовая ошибка"}}
+    error = gspread.exceptions.APIError(response)
+    delay = Mock()
+    refresh = Mock(return_value=1)
+
+    def button_state(sheet):
+        """Возвращает текущие данные K1 из имитации защищённого листа."""
+        return True, note
+
+    def batch_update(body):
+        """Первый запрос примечания отклоняется без записи."""
+        nonlocal note
+        (request,) = body["requests"]
+        row = request["updateCells"]
+        if row["fields"] == "note":
+            if target.spreadsheet.batch_update.call_count == 2:
+                raise error
+            note = row["rows"][0]["values"][0]["note"]
+
+    monkeypatch.setattr(k1, "button_state", button_state)
+    monkeypatch.setattr(k1, "refresh", refresh)
+    monkeypatch.setattr(k1.time, "sleep", delay)
+    target.spreadsheet.batch_update.side_effect = batch_update
+    if status == 429:
+        assert k1.poll(target, lambda: source) == 1
+        assert note.endswith("МСК (вручную)")
+        delay.assert_called_once_with(1)
+        assert target.spreadsheet.batch_update.call_count == 3
+    else:
+        with pytest.raises(gspread.exceptions.APIError):
+            k1.poll(target, lambda: source)
+        assert note == "прошлый запуск"
+        delay.assert_not_called()
+        assert target.spreadsheet.batch_update.call_count == 2
+    refresh.assert_called_once_with(target, source)
