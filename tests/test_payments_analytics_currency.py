@@ -62,3 +62,68 @@ def test_incomplete_bulletin():
     """Прерывает расчёт при неполном ответе ЦБ до подключения к листу выгрузки."""
     with patch.object(ved, "urlopen", return_value=BytesIO(b"<ValCurs/>")), pytest.raises(ValueError):
         ved.load_cbr_rates()
+
+
+def test_ved_without_retired_logistics_columns():
+    """Выгрузка ВЭД проходит после удаления полей из рабочего отчёта."""
+    retired_columns = {
+        "ДАТА ОПЛАТЫ Междун дост",
+        "ДАТА ОПЛАТЫ план Рос дост",
+        "ДАТА ОПЛАТЫ за таможенное оформление",
+        "ДАТА ОПЛАТЫ Хранение",
+        "ДАТА ОПЛАТЫ план Простой",
+        "РАСХОДЫ ЗА ОТВЕТ ПО КТС, РУБ.",
+        "ДАТА ОПЛАТЫ план Услуги",
+        "дата план для платежного календаря услуги",
+        "Заявка в 1С Услуги",
+        "Статус оплаты ТО Услуги",
+    }
+    source_columns = set(ved.LOGISTICS_VED_REQUIRED_COLUMNS)
+    for config in ved.VED_PAYMENT_CONFIGS:
+        source_columns.update(config["columns"].values())
+    assert source_columns.isdisjoint(retired_columns)
+    headers = sorted((source_columns - {ved.VED_RUSSIAN_DELIVERY_PLAN_COLUMN}) | {"ORDER_LINE_ID"})
+    source_values = dict.fromkeys(headers, "")
+    source_values.update({
+        "ORDER_LINE_ID": "OL-1",
+        "РАСХОДЫ ЗА МЕЖДУНАРОДНУЮ ТРАНСПОРТИРОВКУ, USD": "125",
+        "РАСХОДЫ ПО ДОСТАВКЕ ДО СКЛАДА, РУБ.": "1 000,00",
+        "РАСХОДЫ ЗА ТАМОЖЕННОЕ ОФОРМЛЕНИЕ, РУБ.": "150",
+        "РАСХОДЫ ХРАНЕНИЕ ГРУЗА, РУБ.": "250",
+        "РАСХОДЫ на ПРОСТОЙ, USD": "350",
+        "дата план для платежного календаря рос дост": "15.04.2026",
+        "Статус оплаты доставки до склада": "оплачено",
+    })
+
+    service = ved.VedBalanceAnalyticsService()
+    source_rows = [[], [], [], headers, [source_values[name] for name in headers]]
+    with patch.object(ved, "GoogleTabs") as connector:
+        connector.return_value.sheet_title.get_all_values.return_value = source_rows
+        archive = connector.return_value.table.worksheet.return_value
+        archive.get_all_values.return_value = [
+            ["ORDER_LINE_ID", "Дата_план"],
+            ["OL-1", "12.04.2026"],
+            ["OL-no-date"],
+        ]
+        result = service.run().set_index("Номер этапа платежа")
+
+    assert result.index.tolist() == [4, 5, 6, 7, 8]
+    assert result["Сумма_оплаты"].tolist() == [125, 1000, 150, 250, 350]
+    assert result.at[5, "Дата_план"] == "12.04.2026"
+    assert result.drop(index=5)["Дата_план"].isna().all()
+    assert result.at[5, "Дата_платеж_календарь"] == "15.04.2026"
+    assert result.at[5, "Оплачено"] == 1000
+    assert result.at[5, "Не_оплачено"] == 0
+
+
+def test_repeated_delivery_order_id_is_rejected():
+    service = ved.VedBalanceAnalyticsService()
+    with patch.object(ved, "GoogleTabs") as connector:
+        archive = connector.return_value.table.worksheet.return_value
+        archive.get_all_values.return_value = [
+            ["ORDER_LINE_ID", "Дата_план"],
+            ["OL-1", "12.04.2026"],
+            ["OL-1", "15.04.2026"],
+        ]
+        with pytest.raises(ValueError, match="повторный ORDER_LINE_ID"):
+            service.load_russian_delivery_plan_dates()
