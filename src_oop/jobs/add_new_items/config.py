@@ -110,7 +110,7 @@ UNIT_MAIN_SKU_HEADER = "Артикул"
 AUTOPILOT_SKU_HEADER = "Артикул"
 
 # Значение 100 соответствует ручной пометке "добавляем товар" в Сопост.
-SOPOST_ADD_FLAG = 100
+SOPOST_ADD_FLAG = 500
 
 STATUS_YES = "да"
 STATUS_NO = "нет"
